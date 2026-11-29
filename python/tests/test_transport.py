@@ -291,9 +291,9 @@ def test_quic_dial_queued_reposts_with_ticket_and_reports_session_queued(monkeyp
     assert all(p["params"]["transport"] == "quic" for p in http.posts)
     assert all(p["headers"]["Prefer"] == "respond-async" for p in http.posts)
     assert all(p["redirects"] is False for p in http.posts)
-    assert [(e.type, e.raw["ticket"], e.raw["transport"]) for e in events] == [
-        ("session.queued", "t1.1", "quic"),
-        ("session.queued", "t1.1", "quic"),
+    assert [(e.type, e.raw["ticket"], e.raw["transport"], e.raw["retry_after_ms"]) for e in events] == [
+        ("session.queued", "t1.1", "quic", 0),
+        ("session.queued", "t1.1", "quic", 0),
     ]
 
 
@@ -331,6 +331,22 @@ def test_queued_dial_restarts_its_budget_and_an_expired_one_cancels_the_dial(mon
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(s._connect())
     assert cancelled == [True]
+
+
+def test_the_retry_after_wait_is_not_charged_to_the_dial_budget(monkeypatch):
+    """A 202's Retry-After wait plus the ticketed re-POST may outlast the whole
+    dial budget (QUIC's is 5 s, the wait is capped at 5 s): the restart covers both."""
+    monkeypatch.setitem(sess_mod.TRANSPORT_DIAL_TIMEOUTS_S, "quic", 0.05)
+    s = make_session(transport="quic")
+
+    async def queued_with_a_long_wait():
+        """Asked to wait 60 ms against a 50 ms budget; the re-POST answers 30 ms later."""
+        s._call_queued("quic", {"type": "session.queued", "ticket": "t", "retry_after_ms": 60})
+        await asyncio.sleep(0.09)
+        return FakeWire("quic")
+
+    s._dial_quic = queued_with_a_long_wait
+    assert asyncio.run(s._connect()).kind == "quic"
 
 
 def test_ws_session_queued_frame_reaches_on_event():

@@ -253,16 +253,18 @@ export type WireDialer = (opts: WireOptions) => Promise<Wire>
 // shared helpers
 // ---------------------------------------------------------------------------
 
-/** A dial deadline that queued progress restarts (each 202 session.queued). */
-function dialBudget(ms: number, label: string): { expired: Promise<never>; restart(): void; clear(): void } {
+/** A dial deadline that queued progress restarts (each 202 session.queued).
+ * `extraMs` is the Retry-After wait the SDK spends before its re-POST: the
+ * restarted budget covers that wait AND the re-POST, never the wait alone. */
+function dialBudget(ms: number, label: string): { expired: Promise<never>; restart(extraMs: number): void; clear(): void } {
   const { promise: expired, reject } = Promise.withResolvers<never>()
   const fire = (): void => reject(new TransportDialError(`${label} timed out after ${ms}ms`))
   let timer = setTimeout(fire, ms)
   return {
     expired,
-    restart: () => {
+    restart: (extraMs) => {
       clearTimeout(timer)
-      timer = setTimeout(fire, ms)
+      timer = setTimeout(fire, ms + extraMs)
     },
     clear: () => clearTimeout(timer),
   }
@@ -270,13 +272,15 @@ function dialBudget(ms: number, label: string): { expired: Promise<never>; resta
 
 /** The calls POST's 202 body: the WS lane's `session.queued` status plus the
  * queue `ticket` and the hub's stated deadline `expires_at` (epoch ms, hub
- * clock). `transport` names the dial that is queued. */
+ * clock). The SDK adds `retry_after_ms` (its wait before the next re-POST)
+ * and `transport` (the dial that is queued). */
 export interface CallQueued {
   type: 'session.queued'
   ticket: string
   expires_at?: number
   waited_ms?: number
   position?: number | null
+  retry_after_ms?: number
   transport?: 'quic' | 'webrtc'
 }
 
@@ -335,10 +339,11 @@ export async function postCall(
     if (res.status !== 202) return res
     const queued = parseQueued(await res.json().catch(() => null))
     if (Date.now() - started > QUEUED_MAX_MS) throw new TransportDialError('calls POST still queued past the hub bound')
+    queued.retry_after_ms = retryAfterMs(res.headers.get('retry-after'))
     wdbg(`dial queued ticket=${queued.ticket} waited_ms=${String(queued.waited_ms)}`)
     opts.onQueued?.(queued)
     url.searchParams.set('ticket', queued.ticket)
-    await sleep(retryAfterMs(res.headers.get('retry-after')), opts.signal)
+    await sleep(queued.retry_after_ms, opts.signal)
   }
 }
 
@@ -965,22 +970,25 @@ export async function connectWire(
     // client will complete.
     const abort = new AbortController()
     const budget = dialBudget(TRANSPORT_DIAL_TIMEOUT_MS[name], `transport=${name} dial`)
-    const pending = dial(name, {
-      ...opts,
-      signal: opts.signal ? AbortSignal.any([opts.signal, abort.signal]) : abort.signal,
-      onQueued: (status) => {
-        budget.restart()
-        opts.onQueued?.({ ...status, transport: name })
-      },
-    })
+    let pending: Promise<Wire> | undefined
     try {
+      // Inside the try: a dialer that throws synchronously takes the same
+      // fallback path as a rejected dial, and `finally` clears the budget.
+      pending = dial(name, {
+        ...opts,
+        signal: opts.signal ? AbortSignal.any([opts.signal, abort.signal]) : abort.signal,
+        onQueued: (status) => {
+          budget.restart(status.retry_after_ms ?? 0)
+          opts.onQueued?.({ ...status, transport: name })
+        },
+      })
       const wire = await Promise.race([pending, budget.expired])
       console.info(`[sense] transport=${name} live`)
       return wire
     } catch (err) {
       abort.abort(err)
       // A late-resolving dial must not leak an orphaned live wire.
-      void pending.then((w) => w.close(), () => undefined)
+      void pending?.then((w) => w.close(), () => undefined)
       if (opts.transport !== 'auto' || opts.signal?.aborted) throw err
       console.info(`[sense] transport=${name} failed (${errMessage(err)}) — falling back`)
     } finally {

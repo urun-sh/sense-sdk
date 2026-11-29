@@ -250,8 +250,9 @@ class Session:
         self._ctx = Context(session=self)
         self._onwave_handlers: list[tuple[Callable, bool]] = []
         self._event_handlers: list[Callable[[SessionEvent], None]] = []
-        #: Restarts the running non-ws dial's budget (set by _dial_within_budget).
-        self._dial_bump: Callable[[], None] | None = None
+        #: Restarts the running non-ws dial's budget, plus the given wait in
+        #: seconds (set by _dial_within_budget).
+        self._dial_bump: Callable[[float], None] | None = None
         #: Lane state behind :attr:`state`: the current lane has delivered a
         #: wave / when a lane last ended with no answers since / how its wire closed.
         self._live = False
@@ -365,12 +366,13 @@ class Session:
 
     def _call_queued(self, transport: str, status: dict) -> None:
         """A calls POST answered 202 ``session.queued``: queued is progress, so
-        the dial budget restarts and the app sees the status. A closed session
-        stops re-POSTing here."""
+        the dial budget restarts (covering the Retry-After wait before the
+        re-POST, ``retry_after_ms``) and the app sees the status. A closed
+        session stops re-POSTing here."""
         if self._closed:
             raise ProtocolError("session closed while dialing")
         if self._dial_bump is not None:
-            self._dial_bump()
+            self._dial_bump(status.get("retry_after_ms", 0) / 1000)
         self._emit(**{**status, "transport": transport})
 
     def _emit(self, **fields: Any) -> None:
@@ -799,9 +801,9 @@ class Session:
         budget = TRANSPORT_DIAL_TIMEOUTS_S[name]
         deadline = loop.time() + budget
 
-        def bump() -> None:
+        def bump(wait_s: float) -> None:
             nonlocal deadline
-            deadline = loop.time() + budget
+            deadline = loop.time() + budget + wait_s
 
         self._dial_bump = bump
         task = asyncio.ensure_future(dial())

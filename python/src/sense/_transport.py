@@ -175,10 +175,13 @@ async def post_call(  # noqa: PLR0913 - keyword-only request parts + the queued-
         if time.monotonic() - started > QUEUED_MAX_S:
             raise TransportFailed("calls POST still queued past the hub bound")
         queued["type"] = "session.queued"
+        wait_s = _retry_after_s(res.headers.get("Retry-After"))
+        # The SDK's wait before the re-POST: the dial budget restart covers it.
+        queued["retry_after_ms"] = round(wait_s * 1000)
         if on_queued is not None:
             on_queued(queued)
         params["ticket"] = queued["ticket"]
-        await asyncio.sleep(_retry_after_s(res.headers.get("Retry-After")))
+        await asyncio.sleep(wait_s)
 
 
 def _retry_after_s(header: str | None) -> float:
