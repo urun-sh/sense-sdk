@@ -80,6 +80,7 @@ jobs:
           name: python-dist
           path: dist/urun_sense-*
           if-no-files-found: error
+          retention-days: 7
       - name: Install the wheel into a clean consumer outside the checkout
         run: |
           set -euo pipefail
@@ -131,6 +132,7 @@ jobs:
           name: npm-tarball
           path: ${{ runner.temp }}/urun-sh-sense-*.tgz
           if-no-files-found: error
+          retention-days: 7
       - name: Install the tarball into a clean consumer outside the checkout
         run: |
           set -euo pipefail
