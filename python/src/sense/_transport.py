@@ -24,7 +24,9 @@ import json
 import logging
 import ssl
 import struct
+import time
 import urllib.parse
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -38,8 +40,15 @@ log = logging.getLogger("sense")
 #: dance through the console's same-origin relay (1.2-1.8 s direct,
 #: 2026-11-15; the relay hop adds its own fetch), so prod fell back off a
 #: rung that would have connected. WebRTC gets a longer budget for
-#: ICE + DTLS + datachannel open.
+#: ICE + DTLS + datachannel open. A 202 ``session.queued`` restarts the
+#: budget (:func:`post_call`): queued is progress, not a hang.
 TRANSPORT_DIAL_TIMEOUTS_S = {"quic": 5.0, "webrtc": 30.0}
+#: Longest Retry-After honored between queued re-POSTs: the hub stops
+#: admitting a queued row whose polls have been silent for 10 s.
+QUEUED_RETRY_CAP_S = 5.0
+#: The hub bounds a queued dial itself (<= 60 s, then the typed 504); this
+#: only stops a server that would answer 202 forever.
+QUEUED_MAX_S = 120.0
 
 #: Largest single inbound message (websocket frame / datachannel message)
 #: the client accepts. Server events are small JSON; this only bounds memory
@@ -123,6 +132,63 @@ def _client_ssl_context() -> ssl.SSLContext:
 
 class TransportFailed(RuntimeError):
     """A non-WS transport could not be established (fallback signal in auto)."""
+
+
+async def post_call(  # noqa: PLR0913 - keyword-only request parts + the queued-status sink
+    http: aiohttp.ClientSession,
+    url: str,
+    *,
+    params: dict[str, str],
+    headers: dict[str, str],
+    data: str | None = None,
+    on_queued: Callable[[dict], None] | None = None,
+) -> tuple[int, str]:
+    """POST ``/v1/realtime/calls`` asking for the queued answer (``Prefer: respond-async``).
+
+    A dial the pool cannot admit at once answers 202 ``session.queued`` with a
+    ``ticket``: report it (``on_queued``), wait ``Retry-After``, and re-POST
+    the same body with ``ticket=`` (the hub re-polls the same caller-bound
+    queue row, so the place in line is kept) until the admission's answer or
+    a terminal status. A hub without the 202 holds the POST instead. Returns
+    ``(status, body)``. Never follows a redirect: the bearer key must not be
+    replayed elsewhere.
+    """
+    params = dict(params)
+    started = time.monotonic()
+    while True:
+        res = await http.post(
+            url,
+            params=params,
+            data=data,
+            headers={**headers, "Prefer": "respond-async"},
+            allow_redirects=False,
+        )
+        body = await res.text()
+        if res.status != 202:
+            return res.status, body
+        try:
+            queued = json.loads(body)
+        except ValueError:
+            queued = None
+        if not isinstance(queued, dict) or not isinstance(queued.get("ticket"), str) or not queued["ticket"]:
+            raise TransportFailed("queued calls answer carries no ticket")
+        if time.monotonic() - started > QUEUED_MAX_S:
+            raise TransportFailed("calls POST still queued past the hub bound")
+        queued["type"] = "session.queued"
+        if on_queued is not None:
+            on_queued(queued)
+        params["ticket"] = queued["ticket"]
+        await asyncio.sleep(_retry_after_s(res.headers.get("Retry-After")))
+
+
+def _retry_after_s(header: str | None) -> float:
+    """Retry-After as the wait before the next queued re-POST: 1 s when absent
+    or malformed, never past :data:`QUEUED_RETRY_CAP_S`."""
+    try:
+        seconds = float(header) if header is not None else 1.0
+    except ValueError:
+        return 1.0
+    return min(seconds, QUEUED_RETRY_CAP_S) if seconds >= 0 else 1.0
 
 
 class Wire:
@@ -566,9 +632,9 @@ class RtcWire(Wire):
         self._dc: Any = None
         self._msgs: asyncio.Queue[str | None] = asyncio.Queue()
 
-    async def connect(
+    async def connect(  # noqa: PLR0913 - the dial's inputs + the queued-status sink
         self, http: aiohttp.ClientSession, calls_url: str, api_key: str, model: str,
-        *, dcid: str,
+        *, dcid: str, on_queued: Callable[[dict], None] | None = None,
     ) -> None:
         """Open the peer connection, POST the offer, and wait for the datachannel."""
         try:
@@ -603,18 +669,18 @@ class RtcWire(Wire):
 
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
-        res = await http.post(
-            f"{calls_url}?model={urllib.parse.quote(model)}&dcid={urllib.parse.quote(dcid)}",
-            data=pc.localDescription.sdp,
+        status, body = await post_call(
+            http,
+            calls_url,
+            params={"model": model, "dcid": dcid},
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/sdp"},
-            # Never replay the bearer key to wherever a redirect points.
-            allow_redirects=False,
+            data=pc.localDescription.sdp,
+            on_queued=on_queued,
         )
-        body = await res.text()
-        if res.status == 402:
+        if status == 402:
             raise OutOfCreditsError()  # admission gate: terminal, never retried
-        if res.status != 201:
-            raise TransportFailed(f"POST /v1/realtime/calls -> {res.status}: {body[:200]}")
+        if status != 201:
+            raise TransportFailed(f"POST /v1/realtime/calls -> {status}: {body[:200]}")
         await pc.setRemoteDescription(RTCSessionDescription(sdp=body, type="answer"))
         await self._wait_dc_open()
 
