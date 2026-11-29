@@ -14,6 +14,7 @@ import types
 import pytest
 import sense._session as sess_mod
 from sense import Question, QuestionKind, Session
+from sense._core import WaveAssembler
 from sense._transport import (
     WT_CONTROL_FRAME_MAX,
     QuicWire,
@@ -214,6 +215,154 @@ def test_dial_budgets_cover_each_nonws_transport():
     # Still bounded, so UDP-blocked callers fail over quickly.
     assert TRANSPORT_DIAL_TIMEOUTS_S["quic"] <= 5.0
     assert TRANSPORT_DIAL_TIMEOUTS_S["webrtc"] > TRANSPORT_DIAL_TIMEOUTS_S["quic"]
+
+
+# ---------------------------------------------------------------------------
+# queued calls dial (Prefer: respond-async -> 202 session.queued + ticket)
+# ---------------------------------------------------------------------------
+
+
+class _CallsRes:
+    """One scripted calls-POST answer."""
+
+    def __init__(self, status: int, body: str, headers: dict | None = None):
+        """Take the status, body text and headers."""
+        self.status = status
+        self._body = body
+        self.headers = headers or {}
+
+    async def text(self) -> str:
+        """The body text."""
+        return self._body
+
+
+def _queued_202(ticket: str) -> _CallsRes:
+    """The hub's queued answer; Retry-After 0 keeps the re-POST loop off the clock."""
+    body = {"type": "session.queued", "position": None, "waited_ms": 5, "ticket": ticket, "expires_at": 1}
+    return _CallsRes(202, json.dumps(body), {"Retry-After": "0"})
+
+
+class _CallsHttp:
+    """aiohttp-session fake: scripted answers, every POST recorded."""
+
+    def __init__(self, answers: list[_CallsRes]):
+        """Take the answers in order."""
+        self.answers = list(answers)
+        self.posts: list[dict] = []
+
+    async def post(self, url, *, params=None, data=None, headers=None, allow_redirects=True):
+        """Record the POST and answer the next scripted response."""
+        self.posts.append(
+            {"params": dict(params or {}), "data": data, "headers": dict(headers or {}), "redirects": allow_redirects}
+        )
+        return self.answers.pop(0)
+
+    async def close(self) -> None:
+        """Nothing to release."""
+
+
+def test_quic_dial_queued_reposts_with_ticket_and_reports_session_queued(monkeypatch):
+    """A 202 session.queued re-POSTs with its ticket (same queue row) until the
+    201 answer, and the app sees session.queued with the ticket and transport."""
+    answer = {"callId": "c1", "url": "https://edge.test:4433/wt", "token": "tok", "certHashes": ["x"]}
+    http = _CallsHttp([_queued_202("t1.1"), _queued_202("t1.1"), _CallsRes(201, json.dumps(answer))])
+    monkeypatch.setattr(sess_mod, "_http_session", lambda: http)
+
+    class _Quic:
+        """QuicWire fake: records the answer it was handed."""
+
+        def __init__(self, got, _http):
+            """Keep the answer."""
+            self.answer = got
+
+        async def connect(self):
+            """Connected."""
+
+        async def close(self):
+            """Closed."""
+
+    monkeypatch.setattr(sess_mod, "QuicWire", _Quic)
+    s = make_session(transport="quic")
+    events = []
+    s.on_event(events.append)
+    wire = asyncio.run(s._dial_quic())
+    assert wire.answer == answer
+    assert [p["params"].get("ticket") for p in http.posts] == [None, "t1.1", "t1.1"]
+    assert all(p["params"]["transport"] == "quic" for p in http.posts)
+    assert all(p["headers"]["Prefer"] == "respond-async" for p in http.posts)
+    assert all(p["redirects"] is False for p in http.posts)
+    assert [(e.type, e.raw["ticket"], e.raw["transport"], e.raw["retry_after_ms"]) for e in events] == [
+        ("session.queued", "t1.1", "quic", 0),
+        ("session.queued", "t1.1", "quic", 0),
+    ]
+
+
+def test_queued_dial_restarts_its_budget_and_an_expired_one_cancels_the_dial(monkeypatch):
+    """Each 202 restarts the dial budget (queued is progress); a dial that stops
+    reporting progress expires and is cancelled, which aborts its calls POST."""
+    # asyncio has no fake clock: a 50 ms budget keeps the real waits short.
+    monkeypatch.setitem(sess_mod.TRANSPORT_DIAL_TIMEOUTS_S, "webrtc", 0.05)
+    s = make_session(transport="webrtc")
+    events = []
+    s.on_event(events.append)
+
+    async def queued_then_admitted():
+        """Queued for ~90 ms against the 50 ms budget, then live."""
+        for _ in range(3):
+            await asyncio.sleep(0.03)
+            s._call_queued("webrtc", {"type": "session.queued", "ticket": "t"})
+        return FakeWire("webrtc")
+
+    s._dial_webrtc = queued_then_admitted
+    assert asyncio.run(s._connect()).kind == "webrtc"
+    assert [e.type for e in events] == ["session.queued"] * 3
+
+    cancelled = []
+
+    async def stalled():
+        """Never reports progress."""
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    s._dial_webrtc = stalled
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(s._connect())
+    assert cancelled == [True]
+
+
+def test_the_retry_after_wait_is_not_charged_to_the_dial_budget(monkeypatch):
+    """A 202's Retry-After wait plus the ticketed re-POST may outlast the whole
+    dial budget (QUIC's is 5 s, the wait is capped at 5 s): the restart covers both."""
+    monkeypatch.setitem(sess_mod.TRANSPORT_DIAL_TIMEOUTS_S, "quic", 0.05)
+    s = make_session(transport="quic")
+
+    async def queued_with_a_long_wait():
+        """Asked to wait 60 ms against a 50 ms budget; the re-POST answers 30 ms later."""
+        s._call_queued("quic", {"type": "session.queued", "ticket": "t", "retry_after_ms": 60})
+        await asyncio.sleep(0.09)
+        return FakeWire("quic")
+
+    s._dial_quic = queued_with_a_long_wait
+    assert asyncio.run(s._connect()).kind == "quic"
+
+
+def test_ws_session_queued_frame_reaches_on_event():
+    """The WS lane's session.queued status frame reaches on_event (TS parity)."""
+    s = make_session()
+    events = []
+    s.on_event(events.append)
+    frame = json.dumps({"type": "session.queued", "position": 2, "depth": 2, "waited_ms": 20000, "eta_ms": None})
+
+    async def go():
+        """Run the wire loop over the one frame."""
+        s._line_buf = ""
+        return [w async for w in s._run_wire_loop(WaveAssembler(s.questions), FakeWire("ws", [frame], close_after=True))]
+
+    asyncio.run(go())
+    assert [(e.type, e.raw["position"]) for e in events] == [("session.queued", 2)]
 
 
 # ---------------------------------------------------------------------------

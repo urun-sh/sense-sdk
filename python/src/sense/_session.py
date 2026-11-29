@@ -47,6 +47,7 @@ from ._transport import (
     WsWire,
     _client_ssl_context,
     check_base_url,
+    post_call,
 )
 
 
@@ -249,6 +250,9 @@ class Session:
         self._ctx = Context(session=self)
         self._onwave_handlers: list[tuple[Callable, bool]] = []
         self._event_handlers: list[Callable[[SessionEvent], None]] = []
+        #: Restarts the running non-ws dial's budget, plus the given wait in
+        #: seconds (set by _dial_within_budget).
+        self._dial_bump: Callable[[float], None] | None = None
         #: Lane state behind :attr:`state`: the current lane has delivered a
         #: wave / when a lane last ended with no answers since / how its wire closed.
         self._live = False
@@ -354,9 +358,22 @@ class Session:
         plain function called with a :class:`SessionEvent` whose ``type`` is
         ``lane_ended`` (``code``/``message`` are the close code and reason; a
         redial follows), ``reconnected`` (``raw["down_ms"]`` is how long Sense
-        was away), or ``redial_failed`` (terminal)."""
+        was away), ``redial_failed`` (terminal), or ``session.queued`` (the
+        dial is waiting for a seat: ``raw`` carries the hub's queue status, and
+        a QUIC/WebRTC dial adds ``ticket``, ``expires_at`` and ``transport``)."""
         self._event_handlers.append(handler)
         return handler
+
+    def _call_queued(self, transport: str, status: dict) -> None:
+        """A calls POST answered 202 ``session.queued``: queued is progress, so
+        the dial budget restarts (covering the Retry-After wait before the
+        re-POST, ``retry_after_ms``) and the app sees the status. A closed
+        session stops re-POSTing here."""
+        if self._closed:
+            raise ProtocolError("session closed while dialing")
+        if self._dial_bump is not None:
+            self._dial_bump(status.get("retry_after_ms", 0) / 1000)
+        self._emit(**{**status, "transport": transport})
 
     def _emit(self, **fields: Any) -> None:
         ev = SessionEvent(fields)
@@ -658,19 +675,18 @@ class Session:
         http = _http_session()
         wire: QuicWire | None = None
         try:
-            res = await http.post(
+            status, body = await post_call(
+                http,
                 self._calls_url(),
                 params={"model": self.model, "transport": "quic", "dcid": self._dcid},
                 headers={"Authorization": f"Bearer {self.api_key}"},
-                # Never replay the bearer key to wherever a redirect points.
-                allow_redirects=False,
+                on_queued=lambda q: self._call_queued("quic", q),
             )
-            body = await res.text()
-            if res.status == 402:
+            if status == 402:
                 raise OutOfCreditsError()  # admission gate: terminal, never retried
-            if res.status != 201:
+            if status != 201:
                 raise TransportFailed(
-                    f"POST /v1/realtime/calls?transport=quic -> {res.status}: {body[:200]}"
+                    f"POST /v1/realtime/calls?transport=quic -> {status}: {body[:200]}"
                 )
             try:
                 answer = json.loads(body)
@@ -697,7 +713,14 @@ class Session:
         http = _http_session()
         wire = RtcWire()
         try:
-            await wire.connect(http, self._calls_url(), self.api_key, self.model, dcid=self._dcid)
+            await wire.connect(
+                http,
+                self._calls_url(),
+                self.api_key,
+                self.model,
+                dcid=self._dcid,
+                on_queued=lambda q: self._call_queued("webrtc", q),
+            )
             return wire
         except BaseException:
             await asyncio.shield(wire.close())
@@ -770,6 +793,36 @@ class Session:
         )
         await asyncio.sleep(delay)
 
+    async def _dial_within_budget(self, name: str, dial: Callable[[], Any]) -> Wire:
+        """Run one non-ws dial under its budget. Each 202 ``session.queued``
+        restarts it (queued is progress, not a hang); expiry cancels the dial,
+        which aborts its calls POST so the hub withdraws the queued row."""
+        loop = asyncio.get_running_loop()
+        budget = TRANSPORT_DIAL_TIMEOUTS_S[name]
+        deadline = loop.time() + budget
+
+        def bump(wait_s: float) -> None:
+            nonlocal deadline
+            deadline = loop.time() + budget + wait_s
+
+        self._dial_bump = bump
+        task = asyncio.ensure_future(dial())
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - loop.time()))
+                if done:
+                    return task.result()
+                if loop.time() >= deadline:
+                    raise asyncio.TimeoutError(f"transport={name} dial timed out after {budget}s")
+        finally:
+            self._dial_bump = None
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:  # noqa: BLE001 - the cancelled dial's own exit
+                    pass
+
     async def _connect(self) -> Wire:
         if not self.api_key:
             raise ProtocolError("no API key: pass api_key= or set URUN_API_KEY")
@@ -779,11 +832,9 @@ class Session:
                 log.info("[sense] transport=ws")
                 return await self._dial_ws()
             try:
-                wire = await asyncio.wait_for(
-                    dialers[name](), timeout=TRANSPORT_DIAL_TIMEOUTS_S[name]
-                )
+                wire = await self._dial_within_budget(name, dialers[name])
             except Exception as exc:
-                if self.transport != "auto":
+                if self.transport != "auto" or self._closed:
                     raise
                 log.info(
                     "[sense] transport=%s failed (%s: %s) — falling back",
@@ -1075,7 +1126,11 @@ class Session:
             self._turn_open = False
         elif kind == "error":
             await self._handle_wire_error(asm, data, wire)
-        # everything else (session.*, response.created, ...) is ignored
+        elif kind == "session.queued":
+            # The WS lane's queue status (a QUIC/WebRTC dial reports its 202s
+            # through _call_queued): the app sees where the dial stands.
+            self._emit(**data)
+        # everything else (session.created, response.created, ...) is ignored
 
     async def _complete_turn(self, asm: WaveAssembler) -> AsyncIterator[Wave]:
         """Flush any pending decision line, then flush the assembler."""

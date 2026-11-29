@@ -1,19 +1,20 @@
 /** Transport-layer tests: fallback order, explicit override, codecs, and
  * event-flow parity over a fake (non-WS) wire. All offline. */
-import { describe, expect, test } from "bun:test";
-import { Session, Question, type Wave } from "../src/index.ts";
+import { describe, expect, jest, test } from "bun:test";
+import { Session, Question, type SessionEvent, type Wave } from "../src/index.ts";
 import {
   NdjsonSplitter,
   QuicWire,
   RtcWire,
   TransportDialError,
+  TRANSPORT_DIAL_TIMEOUT_MS,
   MAX_INBOUND_MESSAGE_BYTES,
   connectWire,
   dialWs,
   hashToBytes,
   transportOrder,
 } from "../src/transport.ts";
-import type { Transport, Wire, WireOptions } from "../src/transport.ts";
+import type { CallQueued, Transport, Wire, WireOptions } from "../src/transport.ts";
 
 function dec(qid: string, tMs: number, choice: string, probs: Record<string, number>, conf: number, audioTMs?: number): string {
   return JSON.stringify({
@@ -402,5 +403,189 @@ describe("session over fake wire", () => {
     await consumer;
     expect(got.length).toBe(1);
     expect(got[0]!.tMs).toBe(500);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// queued calls dial (Prefer: respond-async → 202 session.queued + ticket)
+// ---------------------------------------------------------------------------
+
+/** Script the calls POST answers; record every POST (url, headers, body). */
+function fakeCalls(answers: Array<() => Response>) {
+  const calls: Array<{ url: URL; headers: Headers; body: string | null }> = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: new URL(String(input)), headers: new Headers(init?.headers), body: typeof init?.body === "string" ? init.body : null });
+    const next = answers.shift();
+    if (next === undefined) throw new Error("unexpected calls POST");
+    return next();
+  }) as typeof fetch;
+  return { calls, restore: () => { globalThis.fetch = real; } };
+}
+
+/** The hub's queued answer. Retry-After 0 keeps the re-POST loop off the clock. */
+const queued202 = (ticket: string) => (): Response =>
+  new Response(
+    JSON.stringify({ type: "session.queued", position: null, depth: null, waited_ms: 5, eta_ms: null, ticket, expires_at: Date.now() + 60_000 }),
+    { status: 202, headers: { "content-type": "application/json", "retry-after": "0", location: `/v1/realtime/calls?ticket=${ticket}` } },
+  );
+
+class FakeRtc {
+  static last: FakeRtc | null = null;
+  connectionState = "new";
+  iceConnectionState = "new";
+  localDescription: { sdp: string } | null = null;
+  remote: string | null = null;
+  dc = { readyState: "connecting", send() {}, close() {}, onmessage: null, onclose: null, onopen: null };
+  onconnectionstatechange = null;
+  constructor() {
+    FakeRtc.last = this;
+  }
+  createDataChannel() {
+    return this.dc;
+  }
+  addTransceiver() {}
+  async createOffer() {
+    return { type: "offer", sdp: "v=0 offer" };
+  }
+  async setLocalDescription(d: { sdp: string }) {
+    this.localDescription = { sdp: d.sdp };
+  }
+  async setRemoteDescription(d: { sdp: string }) {
+    this.remote = d.sdp;
+    this.dc.readyState = "open";
+  }
+  close() {}
+}
+
+describe("queued calls dial", () => {
+  test("webrtc: a 202 session.queued re-POSTs the same offer with its ticket until the 201 answer", async () => {
+    await withCtors({ RTCPeerConnection: FakeRtc }, async () => {
+      const answer = () => new Response("v=0 answer", { status: 201, headers: { "content-type": "application/sdp" } });
+      const http = fakeCalls([queued202("t1.1"), queued202("t1.1"), answer]);
+      const queued: CallQueued[] = [];
+      try {
+        await new RtcWire({ ...baseOpts, transport: "webrtc", onQueued: (q) => queued.push(q) }).connect();
+        expect(http.calls.map((c) => c.headers.get("prefer"))).toEqual(["respond-async", "respond-async", "respond-async"]);
+        expect(http.calls.map((c) => c.url.searchParams.get("ticket"))).toEqual([null, "t1.1", "t1.1"]);
+        expect(http.calls.map((c) => c.body)).toEqual(["v=0 offer", "v=0 offer", "v=0 offer"]);
+        expect(http.calls.every((c) => c.url.searchParams.get("dcid") === baseOpts.dcid)).toBe(true);
+        expect(queued.map((q) => [q.type, q.ticket, q.retry_after_ms])).toEqual([["session.queued", "t1.1", 0], ["session.queued", "t1.1", 0]]);
+        expect(FakeRtc.last?.remote).toBe("v=0 answer");
+      } finally {
+        http.restore();
+      }
+    });
+  });
+
+  test("quic: a 202 session.queued re-POSTs with its ticket and dials the admitted answer", async () => {
+    const dialed: string[] = [];
+    function FakeWT(url: string): never {
+      dialed.push(url);
+      throw new Error("wt-sentinel"); // past the POST: the admitted answer is being dialed
+    }
+    await withCtors({ WebTransport: FakeWT }, async () => {
+      const answer = { callId: "c1", url: "https://edge.test/wt", token: "tok", certHashes: ["a".repeat(64)] };
+      const http = fakeCalls([queued202("t2.1"), () => Response.json(answer, { status: 201 })]);
+      const queued: CallQueued[] = [];
+      try {
+        const err = await new QuicWire({ ...baseOpts, transport: "quic", onQueued: (q) => queued.push(q) }).connect().then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect((err as Error).message).toBe("wt-sentinel");
+        expect(dialed).toEqual([answer.url]);
+        expect(http.calls.map((c) => c.url.searchParams.get("ticket"))).toEqual([null, "t2.1"]);
+        expect(http.calls.map((c) => c.url.searchParams.get("transport"))).toEqual(["quic", "quic"]);
+        expect(http.calls.map((c) => c.headers.get("prefer"))).toEqual(["respond-async", "respond-async"]);
+        expect(queued.map((q) => q.ticket)).toEqual(["t2.1"]);
+      } finally {
+        http.restore();
+      }
+    });
+  });
+
+  test("session: a queued dial reaches onEvent as session.queued with its ticket; close() aborts the dial", async () => {
+    let seen: WireOptions | undefined;
+    const s = new Session({ apiKey: "sk-test", transport: "webrtc", wireFactory: (o) => { seen = o; return new Promise<Wire>(() => {}); } });
+    const events: SessionEvent[] = [];
+    s.onEvent((e) => events.push(e));
+    void s.connect().catch(() => undefined);
+    seen?.onQueued?.({ type: "session.queued", ticket: "t3.1", transport: "webrtc", expires_at: 1 });
+    expect(events.map((e) => e.type)).toEqual(["session.queued"]);
+    const raw = events[0]?.raw as CallQueued | undefined;
+    expect(raw?.ticket).toBe("t3.1");
+    expect(raw?.transport).toBe("webrtc");
+    await s.close();
+    expect(seen?.signal?.aborted).toBe(true);
+  });
+});
+
+describe("queued dial budget", () => {
+  test("connectWire: each 202 restarts the dial budget; a budget that expires aborts the dial", async () => {
+    const saved = TRANSPORT_DIAL_TIMEOUT_MS.webrtc;
+    TRANSPORT_DIAL_TIMEOUT_MS.webrtc = 40;
+    jest.useFakeTimers();
+    try {
+      // Queued for 90 ms against a 40 ms budget: alive only because every 202 restarts it.
+      let seen: WireOptions | undefined;
+      const admitted = Promise.withResolvers<Wire>();
+      const reported: CallQueued[] = [];
+      const live = connectWire(
+        { ...baseOpts, transport: "webrtc", onQueued: (q) => reported.push(q) },
+        { webrtc: (o) => { seen = o; return admitted.promise; } },
+      );
+      for (let i = 0; i < 3; i++) {
+        jest.advanceTimersByTime(30);
+        seen?.onQueued?.({ type: "session.queued", ticket: "t" });
+      }
+      admitted.resolve(new FakeWire("webrtc"));
+      expect((await live).kind).toBe("webrtc");
+      expect(reported.map((q) => q.transport)).toEqual(["webrtc", "webrtc", "webrtc"]);
+
+      // A dial that stops reporting progress expires — and its calls POST is aborted.
+      let stalled: WireOptions | undefined;
+      const dead = connectWire({ ...baseOpts, transport: "webrtc" }, { webrtc: (o) => { stalled = o; return new Promise<Wire>(() => {}); } }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      jest.advanceTimersByTime(41);
+      expect(await dead).toBeInstanceOf(TransportDialError);
+      expect(stalled?.signal?.aborted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+      TRANSPORT_DIAL_TIMEOUT_MS.webrtc = saved;
+    }
+  });
+
+  test("connectWire: the Retry-After wait is not charged to the budget the re-POST needs", async () => {
+    const saved = TRANSPORT_DIAL_TIMEOUT_MS.quic;
+    TRANSPORT_DIAL_TIMEOUT_MS.quic = 40;
+    jest.useFakeTimers();
+    try {
+      let seen: WireOptions | undefined;
+      const admitted = Promise.withResolvers<Wire>();
+      const live = connectWire({ ...baseOpts, transport: "quic" }, { quic: (o) => { seen = o; return admitted.promise; } });
+      // A 202 asking for a 50 ms wait against a 40 ms budget: the re-POST leaves at
+      // +50 ms and is answered at +80 ms, inside the budget only if the wait is not charged to it.
+      seen?.onQueued?.({ type: "session.queued", ticket: "t", retry_after_ms: 50 });
+      jest.advanceTimersByTime(80);
+      admitted.resolve(new FakeWire("quic"));
+      expect((await live).kind).toBe("quic");
+    } finally {
+      jest.useRealTimers();
+      TRANSPORT_DIAL_TIMEOUT_MS.quic = saved;
+    }
+  });
+
+  test("connectWire: a dialer that throws synchronously falls back like a rejected dial", async () => {
+    await withCtors({ WebTransport: function FakeWT() {}, RTCPeerConnection: function FakeRTC() {} }, async () => {
+      const wire = await connectWire({ ...baseOpts, transport: "auto" }, {
+        quic: () => { throw new TransportDialError("sync throw"); },
+        webrtc: () => Promise.reject(new TransportDialError("rtc down")),
+        ws: async () => new FakeWire("ws"),
+      });
+      expect(wire.kind).toBe("ws");
+    });
   });
 });

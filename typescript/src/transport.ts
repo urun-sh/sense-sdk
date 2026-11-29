@@ -22,14 +22,14 @@ import { errMessage, OutOfCreditsError } from './errors.ts'
 export type Transport = 'auto' | 'quic' | 'webrtc' | 'ws'
 
 export const TRANSPORT_DIAL_TIMEOUT_MS: Record<'quic' | 'webrtc', number> = {
-  quic: 15_000, // the calls POST queues through the pool like the webrtc lane
-  // (3–6.6 s direct at prod lax 2026-11-18, 17 s under load) and THEN the
-  // WT handshake + hello-ack race it — 5 s expired mid-POST repeatedly, both
-  // in Node (ponyfill) and Chrome. Still bounded: a UDP-blocked network
-  // fails here, never hangs.
-  webrtc: 30_000, // the calls POST queues through the pool like the WS lane
-  // (observed up to 17 s at prod lax 2026-11-18) + ICE gather + DTLS +
-  // datachannel open — 10 s expired with the channel milliseconds away
+  quic: 15_000, // the calls POST + the WT handshake + hello-ack (3–6.6 s
+  // direct at prod lax 2026-11-18, 17 s under load on a hub that holds a
+  // queued POST). A 202 session.queued restarts the budget (postCall): queued
+  // is progress, not a hang. Still bounded: a UDP-blocked network fails
+  // here, never hangs.
+  webrtc: 30_000, // the calls POST + ICE gather + DTLS + datachannel open
+  // (10 s expired with the channel milliseconds away); a 202 session.queued
+  // restarts it like the quic budget.
 }
 
 /** Largest single inbound websocket message accepted (server events are small JSON). */
@@ -238,6 +238,13 @@ export interface WireOptions {
   dcid: string
   /** wss://…/v1/realtime?model=… (the WS dial URL). */
   wsUrl: string
+  /** The calls POST answered 202 session.queued (see {@link postCall}): the
+   * hub's queue status, `ticket` included. Called once per 202. */
+  onQueued?: (status: CallQueued) => void
+  /** Aborts the dial: its in-flight calls POST and the queued wait between
+   * re-POSTs. An abandoned dial must leave the hub's queue, never be admitted
+   * later for a client that is gone. */
+  signal?: AbortSignal
 }
 
 export type WireDialer = (opts: WireOptions) => Promise<Wire>
@@ -246,14 +253,105 @@ export type WireDialer = (opts: WireOptions) => Promise<Wire>
 // shared helpers
 // ---------------------------------------------------------------------------
 
-export async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  const { promise, reject } = Promise.withResolvers<never>()
-  const timer = setTimeout(() => reject(new TransportDialError(`${label} timed out after ${ms}ms`)), ms)
-  try {
-    return await Promise.race([p, promise])
-  } finally {
-    clearTimeout(timer)
+/** A dial deadline that queued progress restarts (each 202 session.queued).
+ * `extraMs` is the Retry-After wait the SDK spends before its re-POST: the
+ * restarted budget covers that wait AND the re-POST, never the wait alone. */
+function dialBudget(ms: number, label: string): { expired: Promise<never>; restart(extraMs: number): void; clear(): void } {
+  const { promise: expired, reject } = Promise.withResolvers<never>()
+  const fire = (): void => reject(new TransportDialError(`${label} timed out after ${ms}ms`))
+  let timer = setTimeout(fire, ms)
+  return {
+    expired,
+    restart: (extraMs) => {
+      clearTimeout(timer)
+      timer = setTimeout(fire, ms + extraMs)
+    },
+    clear: () => clearTimeout(timer),
   }
+}
+
+/** The calls POST's 202 body: the WS lane's `session.queued` status plus the
+ * queue `ticket` and the hub's stated deadline `expires_at` (epoch ms, hub
+ * clock). The SDK adds `retry_after_ms` (its wait before the next re-POST)
+ * and `transport` (the dial that is queued). */
+export interface CallQueued {
+  type: 'session.queued'
+  ticket: string
+  expires_at?: number
+  waited_ms?: number
+  position?: number | null
+  retry_after_ms?: number
+  transport?: 'quic' | 'webrtc'
+}
+
+/** Longest Retry-After honored between queued re-POSTs: the hub stops
+ * admitting a queued row whose polls have been silent for 10 s. */
+const QUEUED_RETRY_CAP_MS = 5_000
+/** The hub bounds a queued dial itself (≤ 60 s, then the typed 504); this
+ * only stops a server that would answer 202 forever. */
+const QUEUED_MAX_MS = 120_000
+
+function parseQueued(raw: unknown): CallQueued {
+  const q = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+  if (typeof q.ticket !== 'string' || q.ticket === '') throw new TransportDialError('queued calls answer carries no ticket')
+  return { ...q, type: 'session.queued', ticket: q.ticket } as CallQueued
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>()
+  if (signal?.aborted) {
+    reject(signal.reason)
+    return promise
+  }
+  const onAbort = (): void => {
+    clearTimeout(timer)
+    reject(signal?.reason)
+  }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', onAbort)
+    resolve()
+  }, ms)
+  signal?.addEventListener('abort', onAbort, { once: true })
+  return promise
+}
+
+/** POST /v1/realtime/calls asking for the queued answer (`Prefer:
+ * respond-async`). A dial the pool cannot admit at once answers 202
+ * session.queued with a ticket: report it (`onQueued`), wait Retry-After, and
+ * re-POST the SAME body with `ticket=` — the hub re-polls the same
+ * caller-bound queue row, so the place in line is kept — until the
+ * admission's answer or a terminal status. A hub without the 202 holds the
+ * POST instead (the old behavior). Never follows a redirect: the bearer key
+ * must not be replayed elsewhere. */
+export async function postCall(
+  opts: WireOptions,
+  query: Record<string, string>,
+  body?: { data: string; contentType: string },
+): Promise<Response> {
+  const url = new URL(`${opts.apiBaseUrl.replace(/\/+$/, '')}/v1/realtime/calls`)
+  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
+  const headers: Record<string, string> = { authorization: `Bearer ${opts.apiKey}`, prefer: 'respond-async' }
+  if (body) headers['content-type'] = body.contentType
+  const init: RequestInit = { method: 'POST', headers, body: body?.data, redirect: 'error', signal: opts.signal }
+  const started = Date.now()
+  for (;;) {
+    const res = await fetch(url.toString(), init)
+    if (res.status !== 202) return res
+    const queued = parseQueued(await res.json().catch(() => null))
+    if (Date.now() - started > QUEUED_MAX_MS) throw new TransportDialError('calls POST still queued past the hub bound')
+    queued.retry_after_ms = retryAfterMs(res.headers.get('retry-after'))
+    wdbg(`dial queued ticket=${queued.ticket} waited_ms=${String(queued.waited_ms)}`)
+    opts.onQueued?.(queued)
+    url.searchParams.set('ticket', queued.ticket)
+    await sleep(queued.retry_after_ms, opts.signal)
+  }
+}
+
+/** Retry-After (seconds) as the wait before the next queued re-POST: 1 s
+ * when absent or malformed, never past QUEUED_RETRY_CAP_MS. */
+function retryAfterMs(header: string | null): number {
+  const seconds = Number(header ?? 1)
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, QUEUED_RETRY_CAP_MS) : 1000
 }
 
 /** certHashes entries: the gateway serves base64 sha-256; tolerate lowercase hex. */
@@ -548,11 +646,7 @@ export class QuicWire implements Wire {
       ((await nodePonyfill()) as WtCtor | undefined)
     if (WT === undefined) throw new TransportDialError('no WebTransport implementation on this platform')
 
-    const res = await fetch(
-      `${this.opts.apiBaseUrl.replace(/\/+$/, '')}/v1/realtime/calls?model=${encodeURIComponent(this.opts.model)}&transport=quic&dcid=${encodeURIComponent(this.opts.dcid)}`,
-      // Never replay the bearer key to wherever a redirect points.
-      { method: 'POST', headers: { authorization: `Bearer ${this.opts.apiKey}` }, redirect: 'error' },
-    )
+    const res = await postCall(this.opts, { model: this.opts.model, transport: 'quic', dcid: this.opts.dcid })
     if (res.status === 402) throw new OutOfCreditsError() // admission gate: terminal, never retried
     if (res.status !== 201) {
       throw new TransportDialError(`POST /v1/realtime/calls?transport=quic -> ${res.status}: ${(await res.text()).slice(0, 200)}`)
@@ -760,14 +854,10 @@ export class RtcWire implements Wire {
     }
 
     await pc.setLocalDescription(await pc.createOffer())
-    const res = await fetch(
-      `${this.opts.apiBaseUrl.replace(/\/+$/, '')}/v1/realtime/calls?model=${encodeURIComponent(this.opts.model)}&dcid=${encodeURIComponent(this.opts.dcid)}`,
-      {
-        method: 'POST',
-        headers: { authorization: `Bearer ${this.opts.apiKey}`, 'content-type': 'application/sdp' },
-        body: pc.localDescription!.sdp,
-        redirect: 'error',
-      },
+    const res = await postCall(
+      this.opts,
+      { model: this.opts.model, dcid: this.opts.dcid },
+      { data: pc.localDescription!.sdp, contentType: 'application/sdp' },
     )
     if (res.status === 402) throw new OutOfCreditsError() // admission gate: terminal, never retried
     if (res.status !== 201) {
@@ -868,23 +958,41 @@ export async function connectWire(
   opts: WireOptions,
   dialers: Partial<Record<'quic' | 'webrtc' | 'ws', WireDialer>> = {},
 ): Promise<Wire> {
-  const dial = (name: 'quic' | 'webrtc' | 'ws'): Promise<Wire> =>
-    dialers[name] ? dialers[name]!(opts) : defaultDialers[name](opts)
+  const dial = (name: 'quic' | 'webrtc' | 'ws', o: WireOptions): Promise<Wire> =>
+    dialers[name] ? dialers[name]!(o) : defaultDialers[name](o)
   for (const name of transportOrder(opts.transport)) {
     if (name === 'ws') {
       console.info('[sense] transport=ws')
-      return await dial('ws')
+      return await dial('ws', opts)
     }
-    const pending = dial(name)
+    // A dial that times out, fails or is abandoned aborts its calls POST: the
+    // hub then withdraws it from the queue instead of admitting a dial no
+    // client will complete.
+    const abort = new AbortController()
+    const budget = dialBudget(TRANSPORT_DIAL_TIMEOUT_MS[name], `transport=${name} dial`)
+    let pending: Promise<Wire> | undefined
     try {
-      const wire = await withTimeout(pending, TRANSPORT_DIAL_TIMEOUT_MS[name], `transport=${name} dial`)
+      // Inside the try: a dialer that throws synchronously takes the same
+      // fallback path as a rejected dial, and `finally` clears the budget.
+      pending = dial(name, {
+        ...opts,
+        signal: opts.signal ? AbortSignal.any([opts.signal, abort.signal]) : abort.signal,
+        onQueued: (status) => {
+          budget.restart(status.retry_after_ms ?? 0)
+          opts.onQueued?.({ ...status, transport: name })
+        },
+      })
+      const wire = await Promise.race([pending, budget.expired])
       console.info(`[sense] transport=${name} live`)
       return wire
     } catch (err) {
+      abort.abort(err)
       // A late-resolving dial must not leak an orphaned live wire.
-      void pending.then((w) => w.close(), () => undefined)
-      if (opts.transport !== 'auto') throw err
+      void pending?.then((w) => w.close(), () => undefined)
+      if (opts.transport !== 'auto' || opts.signal?.aborted) throw err
       console.info(`[sense] transport=${name} failed (${errMessage(err)}) — falling back`)
+    } finally {
+      budget.clear()
     }
   }
   throw new TransportDialError('no usable transport (auto order exhausted)')

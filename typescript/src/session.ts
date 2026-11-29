@@ -206,6 +206,10 @@ export class Session {
   /** Client-chosen sticky id for /v1/realtime/calls dials (?dcid): stable
    * per session so a reconnect re-binds to the same member. */
   private readonly dcid = crypto.randomUUID();
+  /** Aborted by close(): an in-flight dial (its calls POST, or its queued
+   * wait) ends, so the hub withdraws it instead of admitting a call nobody
+   * will complete. */
+  private readonly dialAbort = new AbortController();
 
   constructor(opts: SessionOptions = {}) {
     this.apiKeyProvider = opts.apiKey ?? envVar("URUN_API_KEY") ?? "";
@@ -467,6 +471,11 @@ export class Session {
           model: this.model,
           dcid: this.dcid,
           wsUrl: this.realtimeUrl(),
+          // A queued calls dial reaches the app as the WS lane's
+          // session.queued event (ticket, expires_at, transport), never a
+          // silent wait.
+          onQueued: (status) => this.emit(sessionEvent(status)),
+          signal: this.dialAbort.signal,
         });
         await this.install(wire);
         return;
@@ -1026,6 +1035,7 @@ export class Session {
 
   async close(): Promise<void> {
     this.isClosed = true;
+    this.dialAbort.abort(new ProtocolError("protocol", "session closed while connecting"));
     this.stopPresence();
     this.wakeDrive(); // the drive loop must not park through a close
     for (const w of this.waveWaiters.splice(0)) w(null);
