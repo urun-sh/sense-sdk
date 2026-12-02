@@ -31,6 +31,7 @@ from ._session import (
     SenseUnavailable,
     Session,
 )
+from ._sideq import SideQuestionsError
 from ._transport import QuicWire, TransportFailed
 
 __all__ = [
@@ -48,6 +49,7 @@ __all__ = [
     "SenseUnavailable",
     "Session",
     "SessionEvent",
+    "SideQuestionsError",
     "TransportFailed",
     "Wave",
     "session_event",
@@ -90,6 +92,7 @@ class Sense:
         transport: str = "auto",
         *,
         allow_insecure: bool = False,
+        side_questions: str | None = None,
     ) -> None:
         self._kw = {
             "api_key": api_key,
@@ -98,6 +101,7 @@ class Sense:
             "hz": hz,
             "transport": transport,
             "allow_insecure": allow_insecure,
+            "side_questions": side_questions,
         }
         self._session: Session | None = None
 

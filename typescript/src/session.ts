@@ -4,9 +4,10 @@ import { attachStream, type AttachHandle, type AttachOptions, type AttachStream 
 import { checkBaseUrl, connectWire, DialRefused } from "./transport.ts";
 import type { Transport, Wire, WireDialer } from "./transport.ts";
 import { Question, instructionsEnvelope } from "./question.ts";
-import { Wave } from "./wave.ts";
+import { Wave, Result } from "./wave.ts";
 import { Context } from "./context.ts";
 import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
+import { SideQuestions, SideQuestionsError, loadSideQuestions } from "./sideq.ts";
 
 const MAX_FRAME_BYTES = 256_000;
 const TURN_TOKEN_BUDGET = 250_000;
@@ -108,6 +109,9 @@ export interface SessionOptions {
   /** Permit a plaintext http:// or ws:// baseUrl on a non-loopback host. The
    * API key is then sent unencrypted; only use this on a trusted network. */
   allowInsecure?: boolean;
+  /** Compiled side questions (docs/side-questions.md): "off" (default),
+   * "auto", or an explicit artifact path. */
+  sideQuestions?: string;
   /** @internal test seam: override the wire dialer. */
   wireFactory?: WireDialer;
 }
@@ -127,6 +131,17 @@ function wireDefaults(opts: SessionOptions): { transport: Transport; wireFactory
   return { transport: opts.transport ?? "auto", wireFactory: opts.wireFactory ?? connectWire };
 }
 
+/** Compiled side questions setting (docs/side-questions.md): the argument
+ * wins, then the env default, then "off" — the same precedence as
+ * baseUrl/SENSE_BASE_URL. */
+function sideQuestionsSetting(opts: SessionOptions): string {
+  const v = opts.sideQuestions || envVar("SENSE_SIDE_QUESTIONS") || "off";
+  if (typeof v !== "string") {
+    throw new TypeError('sideQuestions must be "off", "auto", or a path');
+  }
+  return v;
+}
+
 export class Session {
   static readonly DEFAULT_BASE_URL = "wss://inference.urun.sh";
   static readonly DEFAULT_MODEL = "sense-latest:bf16";
@@ -140,6 +155,8 @@ export class Session {
   readonly model: string;
   readonly hz: number;
   readonly transport: Transport;
+  /** Compiled side questions (docs/side-questions.md): "off", "auto", or a path. */
+  readonly sideQuestions: string;
   readonly context = new Context(this);
   readonly stats = { waves: 0, turns: 0, errors: 0, reconnects: 0, decisions: 0, protocolErrors: 0 };
 
@@ -181,6 +198,11 @@ export class Session {
   /** The current wire death is the wedge self-heal, not hub churn: keep the
    * pushed state and dial fresh immediately. */
   private selfHealing = false;
+  /** Compiled side questions: the loaded program (null when inactive) and a
+   * once-only resolution guard. Resolved on the first wire install — the
+   * registry is final then. */
+  private sideqProgram: SideQuestions | null = null;
+  private sideqResolved = false;
   /** The wire died and was not replaced: wave streams end once drained. */
   private streamsEnded = false;
   /** The organization ran out of credits (wire 'insufficient_credits' or a
@@ -218,6 +240,7 @@ export class Session {
     this.hz = opts.hz ?? Session.DEFAULT_HZ;
     checkHz(this.hz, opts.hz);
     ({ transport: this.transport, wireFactory: this.wireFactory } = wireDefaults(opts));
+    this.sideQuestions = sideQuestionsSetting(opts);
     for (const q of opts.questions ?? []) this.addQuestionRaw(q);
   }
 
@@ -392,9 +415,148 @@ export class Session {
       session: {
         model: this.model,
         modalities: ["text"],
-        instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        instructions: this.envelopeJson(),
       },
     });
+  }
+
+  /** The §2 instructions envelope as the JSON string the wire carries. */
+  private envelopeJson(): string {
+    return JSON.stringify(instructionsEnvelope(this.registry, this.hz));
+  }
+
+  // ---- compiled side questions (docs/side-questions.md) --------------------
+
+  /** Resolve the sideQuestions flag exactly once, on the first wire install:
+   * the registry is final then and the artifact is validated whole before
+   * anything registers. `auto` failures are one console line and register
+   * nothing; an explicit path throws. */
+  private async sideqResolve(): Promise<void> {
+    if (this.sideqResolved) return;
+    this.sideqResolved = true;
+    const spec = this.sideQuestions;
+    if (spec === "off") return;
+    if (spec === "auto") return await this.sideqResolveAuto();
+    // Explicit path: an unusable artifact is the app's problem, not something
+    // to silently ignore.
+    const program = await loadSideQuestions(spec);
+    const coreQ = this.registry.find((q) => q.name === program.coreName);
+    if (coreQ === undefined) {
+      throw new SideQuestionsError(`${spec}: core.name ${JSON.stringify(program.coreName)} is not registered on this session`);
+    }
+    const reason = program.mismatch(coreQ, this.model) ?? this.sideqCollision(program);
+    if (reason !== null) throw new SideQuestionsError(`${spec}: ${reason}`);
+    this.sideqRegister(program, coreQ);
+  }
+
+  /** `auto`: search `<cwd>/.sense/side-questions/<core>.json` over the
+   * registered noul cores; any failure is one console line, never an error. */
+  private async sideqResolveAuto(): Promise<void> {
+    const noulQs = this.registry.filter((q) => q.kind === "noul");
+    if (noulQs.length === 0) {
+      console.info(`[sense] side questions: auto found no registered noul core question; searched ${this.sideqDir()}`);
+      return;
+    }
+    const found = await this.sideqAutoCandidate(noulQs);
+    if (found.core === undefined) {
+      // One line names what was searched: the first candidate path, or the
+      // first read/parse failure when a file was there but not usable.
+      console.info(`[sense] side questions: auto ${found.firstError ?? `searched ${this.sideqDir()}/${noulQs[0]!.name}.json — no artifact; disabled`}`);
+      return;
+    }
+    const reason = found.program!.mismatch(found.core, this.model) ?? this.sideqCollision(found.program!);
+    if (reason !== null) {
+      console.warn(`[sense] side questions: ${found.path} not applied: ${reason}`);
+      return;
+    }
+    this.sideqRegister(found.program!, found.core);
+  }
+
+  /** The first registered noul core with a loadable artifact file, or
+   * `{ core: undefined, firstError }` when none applies. */
+  private async sideqAutoCandidate(
+    noulQs: Question[],
+  ): Promise<{ core: Question | undefined; path?: string; program?: SideQuestions; firstError?: string }> {
+    let firstError: string | undefined;
+    for (const q of noulQs) {
+      const p = `${this.sideqDir()}/${q.name}.json`;
+      try {
+        return { core: q, path: p, program: await loadSideQuestions(p) };
+      } catch (err) {
+        firstError ??= `${p}: ${errMessage(err)}`;
+      }
+    }
+    return { core: undefined, firstError };
+  }
+
+  /** `<cwd>/.sense/side-questions` (browsers have no cwd; side questions
+   * resolve only where a filesystem exists). */
+  private sideqDir(): string {
+    const g = globalThis as typeof globalThis & { process?: { cwd?: () => string } };
+    return `${g.process?.cwd?.() ?? ""}/.sense/side-questions`;
+  }
+
+  private sideqCollision(program: SideQuestions): string | null {
+    for (let i = 0; i < program.sides.length; i++) {
+      const name = program.wireName(i);
+      if (this.registry.some((q) => q.name === name)) {
+        return `side question wire name ${JSON.stringify(name)} collides with an existing registration`;
+      }
+    }
+    return null;
+  }
+
+  /** Register every side question immediately BEFORE the core question (index
+   * order), so the envelope carries them in wire order. */
+  private sideqRegister(program: SideQuestions, core: Question): void {
+    const i = this.registry.findIndex((q) => q.name === core.name);
+    const entries = program.sides.map((s, idx) => {
+      // Load-time validation pinned the keys to exactly true/false (v1
+      // artifacts do not supply criteria at all).
+      const criteria = s.criteria as { true: string; false: string } | undefined;
+      return new Question({
+        name: program.wireName(idx),
+        kind: "noul",
+        instructions: s.instructions,
+        ...(criteria !== undefined ? { criteria } : {}),
+      });
+    });
+    this.registry.splice(i, 0, ...entries);
+    this.sideqProgram = program;
+    console.info(`[sense] side questions: ${entries.length} side question(s) registered for core ${JSON.stringify(core.name)}`);
+  }
+
+  /** Replace the core question's result with the combined probability (in
+   * place: the same object reaches handlers, the context, and run() consumers)
+   * and emit one event. No-op when no program is active. */
+  private sideqApply(wave: Wave): void {
+    const program = this.sideqProgram;
+    if (program === null) return;
+    if (!wave.has(program.coreName)) return;
+    const coreR = wave.result(program.coreName);
+    if (coreR.kind !== "noul") return;
+    const pSides: number[] = [];
+    for (let i = 0; i < program.sides.length; i++) {
+      const n = program.wireName(i);
+      if (!wave.has(n)) return; // a wave without a side answer cannot combine
+      const r = wave.result(n);
+      if (r.kind !== "noul") return;
+      pSides.push(r.p);
+    }
+    const [applied, p] = program.apply(coreR.p, pSides);
+    if (applied) {
+      wave.replaceResult(program.coreName, new Result({
+        id: coreR.id,
+        kind: "noul",
+        waveId: coreR.waveId,
+        value: p >= 0.5,
+        p,
+        confidence: coreR.confidence,
+        distribution: { true: p, false: 1 - p },
+        top: p >= 0.5 ? "true" : "false",
+      }));
+    }
+    this.emit(sessionEvent({ type: "side_questions", applied, n: applied ? pSides.length : 0, p_core: coreR.p, p }));
   }
 
   private openTurn(): void {
@@ -417,7 +579,7 @@ export class Session {
     this.sendJson({
       type: "response.create",
       response: {
-        instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        instructions: this.envelopeJson(),
         max_output_tokens: TURN_TOKEN_BUDGET,
       },
     });
@@ -506,6 +668,11 @@ export class Session {
       await wire.close();
       throw new ProtocolError("protocol", "session closed while connecting");
     }
+    // Side questions resolve before the first envelope send, so the sq.*
+    // registrations ride the very first session.update. Nothing may await
+    // before the wire is adopted and the message handlers are attached: an
+    // install() microtask gap drops deliveries pumped in that window.
+    const pendingSideq = this.sideqResolve();
     this.wire = wire;
     this.wdbg(`wire installed kind=${wire.kind}`);
     this.connectedAt = Date.now();
@@ -524,6 +691,7 @@ export class Session {
     wire.onClose((code, reason) => {
       if (this.wire === wire) this.onClose(code ?? 0, reason);
     });
+    if (pendingSideq) await pendingSideq;
     this.sendSessionUpdate();
     this.flushOrphanedAudio();
     this.startPresence();
@@ -875,6 +1043,10 @@ export class Session {
   }
 
   private deliver(wave: Wave): void {
+    // Side questions refine the core answer BEFORE anything observes the
+    // wave (context, predicates, handlers, and the run()/waves() queue all
+    // see the combined value).
+    this.sideqApply(wave);
     this.context.ingest(wave);
     this.wedgeRefusals = 0; // waves flowing — any refusal now is the cancel race, not a wedge
     if (!this.answering && this.wire) {

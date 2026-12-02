@@ -15,3 +15,5 @@ export { Context } from "./context.ts";
 export type { WaveHandler } from "./context.ts";
 export { ProtocolError, OutOfCreditsError } from "./errors.ts";
 export type { ProtocolErrorCode } from "./errors.ts";
+export { SideQuestionsError, instructionsFingerprint } from "./sideq.ts";
+export type { SideEntry, SideGate } from "./sideq.ts";
