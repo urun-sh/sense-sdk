@@ -15,6 +15,9 @@ export class Sense {
   readonly hz: number;
   readonly transport: Transport;
   readonly allowInsecure: boolean;
+  /** Compiled side questions (docs/side-questions.md): "off" (default),
+   * "auto", or an explicit artifact path. */
+  readonly sideQuestions: string | undefined;
   private questions: Question[] = [];
   private whens: { pred: Predicate; handler: WaveHandler }[] = [];
   private waveHandlers: { handler: WaveHandler; opts: { coalesce?: boolean } }[] = [];
@@ -31,6 +34,7 @@ export class Sense {
     this.hz = opts.hz ?? Session.DEFAULT_HZ;
     this.transport = opts.transport ?? "auto";
     this.allowInsecure = opts.allowInsecure ?? false;
+    this.sideQuestions = opts.sideQuestions;
     // Fail at construction, not at the first session(): an app should learn
     // about an unsafe SENSE_BASE_URL at startup.
     if (this.baseUrl !== undefined) checkBaseUrl(this.baseUrl, this.allowInsecure);
@@ -101,6 +105,7 @@ export class Sense {
       hz: this.hz,
       transport: this.transport,
       allowInsecure: this.allowInsecure,
+      sideQuestions: this.sideQuestions,
       questions: this.questions,
     });
     for (const { pred, handler } of this.whens) s.context.when(pred, handler);

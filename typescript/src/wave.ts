@@ -129,6 +129,12 @@ export class Wave {
     return r;
   }
 
+  /** Replace one result in place. Compiled side questions use this to swap
+   * the combined probability in for the core answer (docs/side-questions.md). */
+  replaceResult(qid: string, r: Result): void {
+    this.results[qid] = r;
+  }
+
   has(qid: string): boolean {
     return qid in this.results;
   }

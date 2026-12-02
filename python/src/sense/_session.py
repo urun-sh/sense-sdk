@@ -32,10 +32,13 @@ from ._core import (
     OutOfCreditsError,
     ProtocolError,
     Question,
+    QuestionKind,
+    Result,
     SessionEvent,
     Wave,
     WaveAssembler,
 )
+from ._sideq import SideQuestions, SideQuestionsError, load
 from ._transport import (
     MAX_INBOUND_MESSAGE_BYTES,
     MAX_LINE_BYTES,
@@ -227,11 +230,19 @@ class Session:
         transport: str = "auto",
         *,
         allow_insecure: bool = False,
+        side_questions: str | None = None,
     ) -> None:
         if transport not in ("auto", "quic", "webrtc", "ws"):
             raise ValueError(f"unknown transport {transport!r}; expected auto|quic|webrtc|ws")
         self.transport = transport
         self.api_key = api_key or os.environ.get("URUN_API_KEY")
+        #: Compiled side questions (docs/side-questions.md): "off" (default),
+        #: "auto", or an explicit artifact path. The environment supplies the
+        #: default when the argument is absent — the same precedence as
+        #: base_url/SENSE_BASE_URL.
+        self.side_questions = side_questions or os.environ.get("SENSE_SIDE_QUESTIONS") or "off"
+        if not isinstance(self.side_questions, str):
+            raise TypeError('side_questions must be "off", "auto", or a path')
         self.base_url = check_base_url(
             base_url or os.environ.get("SENSE_BASE_URL") or self.DEFAULT_BASE_URL,
             allow_insecure=allow_insecure,
@@ -293,6 +304,11 @@ class Session:
         #: Last app-level send (audio/video/text push, barge-in, keepalive).
         #: A freshly created session is present until this lapses.
         self._last_activity = time.monotonic()
+        #: Compiled side questions: the loaded program (None when inactive)
+        #: and a once-only resolution guard. Resolved at the first envelope
+        #: build — the registry is final then.
+        self._sideq_program: SideQuestions | None = None
+        self._sideq_resolved = False
 
     # -- registration ------------------------------------------------------
 
@@ -334,7 +350,141 @@ class Session:
         }
 
     def _envelope(self) -> dict:
+        self._sideq_resolve()
         return {"questions": {q.name: q.to_envelope() for q in self.questions}, "hz": self.hz}
+
+    # -- compiled side questions (docs/side-questions.md) ---------------------
+
+    def _sideq_resolve(self) -> None:
+        """Resolve the side-questions flag exactly once, at the first
+        envelope build: the registry is final then and the artifact is
+        validated whole before anything registers. ``auto`` failures are one
+        log line and register nothing; an explicit path raises."""
+        if self._sideq_resolved:
+            return
+        self._sideq_resolved = True
+        spec = self.side_questions
+        if spec == "off":
+            return
+        if spec == "auto":
+            found = self._sideq_auto_find()
+            if found is None:
+                return  # one log line already names what was searched
+            core, path = found
+            try:
+                program = load(path)
+            except SideQuestionsError as exc:
+                log.warning("[sense] side questions: %s not applied: %s", path, exc)
+                return
+            reason = program.mismatch(core, self.model) or self._sideq_collision(program)
+            if reason is not None:
+                log.warning("[sense] side questions: %s not applied: %s", path, reason)
+                return
+        else:
+            path = spec
+            program = load(path)  # an explicit path must not be silently ignored
+            core = next((q for q in self.questions if q.name == program.core_name), None)
+            if core is None:
+                raise SideQuestionsError(f"{path}: core.name {program.core_name!r} is not registered on this session")
+            reason = program.mismatch(core, self.model)
+            if reason is not None:
+                raise SideQuestionsError(f"{path}: {reason}")
+            collision = self._sideq_collision(program)
+            if collision is not None:
+                raise SideQuestionsError(f"{path}: {collision}")
+        self._sideq_register(program, core)
+
+    def _sideq_dir(self) -> str:
+        return os.path.join(os.getcwd(), ".sense", "side-questions")
+
+    def _sideq_auto_find(self) -> tuple[Question, str] | None:
+        """The first registered noul question with an artifact file at
+        ``<cwd>/.sense/side-questions/<name>.json``, or None (one line names
+        what was searched)."""
+        candidates = [
+            (q, os.path.join(self._sideq_dir(), f"{q.name}.json"))
+            for q in self.questions
+            if q.kind is QuestionKind.NOUL
+        ]
+        if not candidates:
+            log.info(
+                "[sense] side questions: auto found no registered noul core question; searched %s",
+                self._sideq_dir(),
+            )
+            return None
+        found = next(((q, p) for q, p in candidates if os.path.isfile(p)), None)
+        if found is None:
+            log.info("[sense] side questions: auto searched %s — no artifact; disabled", candidates[0][1])
+            return None
+        return found
+
+    def _sideq_collision(self, program: SideQuestions) -> str | None:
+        names = {q.name for q in self.questions}
+        return next(
+            (f"side question wire name {program.wire_name(i)!r} collides with an existing registration"
+             for i in range(len(program.sides)) if program.wire_name(i) in names),
+            None,
+        )
+
+    def _sideq_register(self, program: SideQuestions, core: Question) -> None:
+        """Register every side question immediately BEFORE the core question
+        (index order), so the envelope carries them in wire order."""
+        core_i = self.questions.index(core)
+        entries = [
+            Question(
+                name=program.wire_name(i),
+                kind=QuestionKind.NOUL,
+                instructions=s.instructions,
+                criteria=s.criteria,
+            )
+            for i, s in enumerate(program.sides)
+        ]
+        self.questions[core_i:core_i] = entries
+        self._sideq_program = program
+        log.info(
+            "[sense] side questions: %d side question(s) registered for core %r",
+            len(entries),
+            core.name,
+        )
+
+    def _sideq_apply(self, wave: Wave) -> None:
+        """Replace the core question's result with the combined probability
+        (in place: the same object reaches handlers and run() consumers) and
+        emit one event. No-op when no program is active."""
+        program = self._sideq_program
+        if program is None:
+            return
+        core_r = wave.results.get(program.core_name)
+        if not isinstance(core_r, Result) or core_r.kind is not QuestionKind.NOUL:
+            return
+        p_sides: list[float] = []
+        for i in range(len(program.sides)):
+            r = wave.results.get(program.wire_name(i))
+            if not isinstance(r, Result) or r.kind is not QuestionKind.NOUL:
+                return  # a wave without a side answer cannot combine
+            p_sides.append(r.p)
+        applied, p = program.apply(core_r.p, p_sides)
+        if applied:
+            top = p >= 0.5
+            wave.replace_result(
+                program.core_name,
+                Result(
+                    wave_id=core_r.wave_id,
+                    kind=core_r.kind,
+                    confidence=core_r.confidence,
+                    value=top,
+                    p=p,
+                    distribution={"true": p, "false": 1.0 - p},
+                    top="true" if top else "false",
+                ),
+            )
+        self._emit(
+            type="side_questions",
+            applied=applied,
+            n=len(p_sides) if applied else 0,
+            p_core=core_r.p,
+            p=p,
+        )
 
     # -- lane state ----------------------------------------------------------
 
@@ -395,6 +545,10 @@ class Session:
     def _accept(self, wave: Wave) -> None:
         if self._closed:
             return  # close() began: no handler may start a reply the teardown no longer sweeps
+        # Side questions refine the core answer BEFORE anything observes the
+        # wave (context, predicates, handlers, and the run() queue all see
+        # the combined value).
+        self._sideq_apply(wave)
         if not self._live:
             self._live = True
             # The first answers on a lane dialed after another ended: Sense is back.

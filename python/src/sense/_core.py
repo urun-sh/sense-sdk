@@ -566,6 +566,15 @@ class Wave:
     def results(self) -> dict[str, Result]:
         return self._results
 
+    def replace_result(self, qid: str, result: Result) -> None:
+        """Replace one question's result and re-derive the argmax signature.
+        Compiled side questions use this to swap the combined probability in
+        for the core answer (docs/side-questions.md)."""
+        self._results[qid] = result
+        self._argmax = tuple(
+            (r.top if isinstance(r, Score) else r.value) for r in self._results.values()
+        )
+
     def result(self, q: Question | str) -> Result:
         qid = q.name if isinstance(q, Question) else str(q)
         try:
