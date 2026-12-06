@@ -13,7 +13,7 @@ dependencies = [
     # QUIC (WebTransport) and WebRTC ship with the base install: `pip install
     # urun-sense` must be able to dial every transport (auto order quic ->
     # webrtc -> ws) with no extras.
-    "aioquic>=1.2",
+    "aioquic>=1.9.2",
     "msgpack>=1.0",
     "aiortc>=1.9",
 ]
