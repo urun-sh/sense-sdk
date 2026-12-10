@@ -266,7 +266,9 @@ const attached = await session.attach({
 
 ```ts
 // server: POST https://inference.urun.sh/v1/realtime/client_secrets with
-// `Authorization: Bearer $URUN_API_KEY` → { value: "ek_…", expires_at }
+// `Authorization: Bearer $URUN_API_KEY` and a body naming the model,
+// {"session":{"type":"realtime","model":"sense-latest"}} (no model is 400)
+// → { value: "<JWT>", expires_at }: a signed JWT, not an `ek_…` key; treat it as opaque
 
 // browser: the SDK re-resolves a fresh secret per dial/redial
 const app = new Sense({
