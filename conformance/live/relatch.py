@@ -4,8 +4,9 @@ Sense and incurs charges: run it only on purpose, with URUN_API_KEY set.
     uv run --project python python conformance/live/relatch.py [--out relatch.jsonl]
 
 One session plays the bundled speech sample on a loop for 40 s, then 20 s of
-silence. Two questions answer throughout; every 2 s a third is added or
-removed with ``add_question``/``remove_questions``. For each change it
+silence. Two questions answer throughout; a third is added, then removed,
+with ``add_question``/``remove_questions``: every 2 s, or once the previous
+change has latched and settled, while the audio lasts. For each change it
 measures:
 
 - the old-question gap: the longest interval between waves from the change
@@ -57,9 +58,9 @@ def speech_pcm() -> bytes:
     return samples[::2].tobytes() + b"\0" * 9600
 
 
-async def audio(speech: bytes):
-    """Real-time audio: speech on a loop, then silence."""
-    start = time.monotonic()
+async def audio(speech: bytes, rec: "Recorder"):
+    """Real-time audio: speech on a loop, then silence. Its start is the run's media clock."""
+    start = rec.audio_start = time.monotonic()
     total = int((SPEECH_S + SILENCE_S) / CHUNK_S)
     for n in range(total):
         await asyncio.sleep(max(0.0, start + n * CHUNK_S - time.monotonic()))
@@ -81,6 +82,12 @@ class Recorder:
         self.out = out
         self.t0 = time.monotonic()
         self.wave_times: list[float] = []
+        #: When the audio started: phases and the end of the run count from here.
+        self.audio_start: float | None = None
+
+    def media_s(self) -> float:
+        """Seconds of audio sent so far."""
+        return 0.0 if self.audio_start is None else time.monotonic() - self.audio_start
 
     def log(self, **row) -> None:
         row["t"] = round((time.monotonic() - self.t0) * 1000)
@@ -95,11 +102,12 @@ class Recorder:
         return max(b - a for a, b in pairwise(edges)) * 1000
 
 
-async def change(s: Session, rec: Recorder, add: bool, phase: str) -> dict:
+async def change(s: Session, rec: Recorder, add: bool, timeout: float) -> dict:
     sent = time.monotonic()
+    phase = "speech" if rec.media_s() < SPEECH_S else "silence"
     latch = s.add_question(TOGGLED) if add else s.remove_questions([TOGGLED.name])
     try:
-        settled = await asyncio.wait_for(latch, LATCH_TIMEOUT_S)
+        settled = await asyncio.wait_for(latch, timeout)
         latch_ms = settled.ms
     except Exception as exc:  # a refusal or a timeout is a result here, not a crash
         rec.log(ev="latch_failed", op="add" if add else "remove", error=repr(exc))
@@ -115,7 +123,7 @@ async def run(out) -> list[dict]:
     rec = Recorder(out)
     s = Session()
     s.set_questions(BASE)
-    s.attach(audio=audio(speech_pcm()))
+    s.attach(audio=audio(speech_pcm(), rec))
 
     async def read() -> None:
         async for w in s.run():
@@ -127,14 +135,13 @@ async def run(out) -> list[dict]:
     try:
         await asyncio.wait_for(s.add_questions([]), LATCH_TIMEOUT_S * 3)  # the first wave
         added = False
-        end = rec.t0 + SPEECH_S + SILENCE_S
-        next_at = time.monotonic()
-        while next_at + TOGGLE_S < end:
-            phase = "speech" if next_at - rec.t0 < SPEECH_S else "silence"
-            rows.append(await change(s, rec, not added, phase))
+        total_s = SPEECH_S + SILENCE_S
+        # A change needs the media to outlast its latch wait and settle, or its numbers measure the end of the audio.
+        while (left := total_s - rec.media_s() - SETTLE_S) > TOGGLE_S:
+            sent = time.monotonic()
+            rows.append(await change(s, rec, not added, min(LATCH_TIMEOUT_S, left)))
             added = not added
-            next_at += TOGGLE_S
-            await asyncio.sleep(max(0.0, next_at - time.monotonic()))
+            await asyncio.sleep(max(0.0, sent + TOGGLE_S - time.monotonic()))
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
