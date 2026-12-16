@@ -21,6 +21,11 @@ dependencies = [
 [project.optional-dependencies]
 # Everything the shipped cheese demo needs beyond the SDK itself.
 demo = ["rich>=13", 'sounddevice>=0.5; sys_platform != "linux"']
+# The `sense run` Playwright executor (then: playwright install chromium).
+browser = ["playwright>=1.40"]
+
+[project.scripts]
+sense = "sense.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/urun-sh/sense-sdk"
