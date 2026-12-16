@@ -266,3 +266,11 @@ def test_a_server_that_does_not_split_answers_every_question_on_one_wave():
     assert asm.feed_line(decisions(["screen"], 0.9, False)[0]) is None
     wave = asm.feed_line(decisions(["said"], 0.1, False)[0])
     assert wave is not None and sorted(wave.results) == ["said", "screen"]
+
+
+def test_the_models_own_settings_ride_session_update_only_when_given():
+    from sense import Sense
+
+    sense = Sense(api_key="k", params={"visual_frames": 1})
+    assert sense._s()._session_update()["session"]["params"] == {"visual_frames": 1}
+    assert "params" not in Session(api_key="k")._session_update()["session"]

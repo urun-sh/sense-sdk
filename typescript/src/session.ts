@@ -145,6 +145,11 @@ export interface SessionOptions {
   /** Permit a plaintext http:// or ws:// baseUrl on a non-loopback host. The
    * API key is then sent unencrypted; only use this on a trusted network. */
   allowInsecure?: boolean;
+  /** The model's own session settings (`session.params`, protocol §2), sent
+   * with every `session.update`; the server validates them against the
+   * model's advertised params_schema. Sense: `{ visual_frames: 1 }` answers
+   * video questions on every wave from the newest changed frame (§6.5). */
+  params?: Record<string, unknown>;
   /** @internal test seam: override the wire dialer. */
   wireFactory?: WireDialer;
 }
@@ -177,6 +182,7 @@ export class Session {
   readonly model: string;
   readonly hz: number;
   readonly transport: Transport;
+  readonly params?: Record<string, unknown>;
   readonly context = new Context(this);
   readonly stats = { waves: 0, turns: 0, errors: 0, reconnects: 0, decisions: 0, protocolErrors: 0 };
 
@@ -266,6 +272,7 @@ export class Session {
     this.baseUrl = checkBaseUrl(opts.baseUrl ?? envVar("SENSE_BASE_URL") ?? Session.DEFAULT_BASE_URL, opts.allowInsecure);
     this.model = opts.model ?? Session.DEFAULT_MODEL;
     this.hz = opts.hz ?? Session.DEFAULT_HZ;
+    this.params = opts.params;
     checkHz(this.hz, opts.hz);
     ({ transport: this.transport, wireFactory: this.wireFactory } = wireDefaults(opts));
     for (const q of opts.questions ?? []) this.addQuestionRaw(q);
@@ -561,6 +568,7 @@ export class Session {
         model: this.model,
         modalities: ["text"],
         instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        ...(this.params !== undefined ? { params: this.params } : {}),
       },
     });
   }
