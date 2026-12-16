@@ -679,19 +679,22 @@ class Predicate:
     """Composable boolean tree over wave results; callable as ``pred(wave)``,
     optionally stateful (``between`` latches per instance)."""
 
-    __slots__ = ("_fn", "_neg")
+    __slots__ = ("_fn", "_neg", "_qids")
 
     def __init__(self, arg: Any, subject: Any = None, value: Any = None) -> None:
         self._neg = False
+        self._qids: frozenset[str] = frozenset()
         if isinstance(arg, str):
             if arg not in _OPS:
                 raise ValueError(f"unknown comparator {arg!r}; expected one of {sorted(_OPS)}")
             if subject is None:
                 raise ValueError(f"comparator {arg!r} needs a subject")
             op, subj, val = arg, subject, value
+            self._qids = frozenset({subj[1]})
             self._fn = lambda w: bool(_OPS[op](_subject_value(subj, w, op), val))
         elif isinstance(arg, tuple):
             subj = arg
+            self._qids = frozenset({subj[1]})
             self._fn = lambda w: bool(_subject_value(subj, w))
         elif callable(arg):
             fn = arg
@@ -702,21 +705,30 @@ class Predicate:
             )
 
     @classmethod
-    def _wrap(cls, fn: Callable[[Wave], bool]) -> Predicate:
+    def _wrap(cls, fn: Callable[[Wave], bool], qids: frozenset[str] = frozenset()) -> Predicate:
         p = cls.__new__(cls)
         p._neg = False
         p._fn = fn
+        p._qids = qids
         return p
+
+    @property
+    def qids(self) -> frozenset[str]:
+        """The questions this predicate reads; empty for a plain callable,
+        whose reads the SDK cannot see."""
+        return self._qids
 
     @classmethod
     def all_of(cls, *preds: Any) -> Predicate:
         children = tuple(_as_predicate(p) for p in preds)
-        return cls._wrap(lambda w: all(p(w) for p in children))
+        qids = frozenset().union(*(p.qids for p in children))
+        return cls._wrap(lambda w: all(p(w) for p in children), qids)
 
     @classmethod
     def any_of(cls, *preds: Any) -> Predicate:
         children = tuple(_as_predicate(p) for p in preds)
-        return cls._wrap(lambda w: any(p(w) for p in children))
+        qids = frozenset().union(*(p.qids for p in children))
+        return cls._wrap(lambda w: any(p(w) for p in children), qids)
 
     @classmethod
     def between(cls, subject: Any, enter: float, exit: float) -> Predicate:
@@ -737,7 +749,7 @@ class Predicate:
                 return True
             return False
 
-        return cls._wrap(_latch)
+        return cls._wrap(_latch, frozenset({subj[1]}))
 
     def __call__(self, wave: Wave) -> bool:
         v = self._fn(wave)
@@ -747,6 +759,7 @@ class Predicate:
         clone = Predicate.__new__(Predicate)
         clone._fn = self._fn
         clone._neg = not self._neg
+        clone._qids = self._qids
         return clone
 
     def __and__(self, other: Any) -> Predicate:
@@ -1042,6 +1055,20 @@ class WhenHandle:
             pass
 
 
+class WaveHandle:
+    """Cancellable registration for :meth:`Context.on_wave`."""
+
+    __slots__ = ("_ctx", "_entry")
+
+    def __init__(self, ctx: Context, entry: tuple) -> None:
+        self._ctx = ctx
+        self._entry = entry
+
+    def cancel(self) -> None:
+        # Identity, not equality: the same handler may be subscribed twice.
+        self._ctx._on_wave = [e for e in self._ctx._on_wave if e is not self._entry]
+
+
 class Context:
     """The execution layer: a bounded wave history (last 512), edge-triggered
     ``when`` handlers and tracked tasks. Passed to handlers as the event
@@ -1145,8 +1172,14 @@ class Context:
         self._whens.append(entry)
         return WhenHandle(self, entry)
 
-    def on_wave(self, handler: Callable[[Context], None], *, source: str | None = None) -> None:
-        self._on_wave.append((handler, source))
+    def on_wave(
+        self, handler: Callable[[Context], None], *, source: str | None = None
+    ) -> WaveHandle:
+        """Call ``handler(ctx)`` on every wave (of ``source`` only, when given).
+        Returns a handle whose ``cancel()`` unsubscribes it."""
+        entry = (handler, source)
+        self._on_wave.append(entry)
+        return WaveHandle(self, entry)
 
     def get(self, question: Question | str, *, source: str | None = None) -> Result | None:
         w = self.latest(source)

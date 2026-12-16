@@ -378,6 +378,16 @@ class Session:
         """The questions the last delivered wave answered (the revision it decoded against)."""
         return list(self._qrev.answered)
 
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` ran."""
+        return self._closed
+
+    @property
+    def context(self) -> Context:
+        """The session's :class:`Context`: wave history, ``when`` and ``on_wave``."""
+        return self._ctx
+
     def _wait_revision(self) -> asyncio.Future[Latch]:
         fut: asyncio.Future[Latch] = asyncio.get_running_loop().create_future()
         fut.add_done_callback(_settle_quietly)
