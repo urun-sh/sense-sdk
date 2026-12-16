@@ -17,14 +17,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 from sense import (
+    MISS_MS,
+    STABLE_WAVES,
+    AfterLeaf,
+    CheckLeaf,
     Context,
+    CoreGroup,
+    CoreSpec,
+    MachineCore,
     Predicate,
     ProtocolError,
     Question,
     QuestionKind,
+    QuestionRevisions,
     Score,
+    SenseLeaf,
     Session,
     Wave,
+    format_line,
+    parse_line,
     session_event,
 )
 
@@ -325,6 +336,160 @@ class TestSession(unittest.TestCase):
             self.assertNotIn("source", frames[0])
 
         asyncio.run(go())
+
+
+# -- plan lines (grammar rev 9) ------------------------------------------------
+
+
+class TestLines(unittest.TestCase):
+    def test_fixture(self):
+        cases = json.loads((FIXTURES / "lines.json").read_text())["cases"]
+        for c in cases:
+            with self.subTest(src=c["src"]):
+                line = parse_line(c["src"])
+                if c.get("error"):
+                    self.assertIsInstance(line, str)
+                    continue
+                self.assertEqual(line, c["line"])
+                self.assertEqual(format_line(line), c["text"])
+                self.assertEqual(parse_line(c["text"]), line)
+
+
+# -- question-set revisions ----------------------------------------------------
+
+#: The fixture's error codes, as the Python SDK words them (its ProtocolError has no code).
+REVISION_ERRORS = {"missing_answer": "missing answer", "unknown_question": "unknown question"}
+
+
+def revision_question(name):
+    return Question(name, QuestionKind.NOUL, instructions=f"{name}?")
+
+
+def revision_step(test, revs, s, wave_id):
+    if "commit" in s:
+        revs.commit([revision_question(n) for n in s["commit"]])
+    if "refuse" in s:
+        revs.refuse(s["refuse"], ProtocolError("refused"))
+        test.assertEqual([q.name for q in revs.current], s["current"])
+    if "wave" not in s:
+        return
+    answer = {"choice": True, "probabilities": {"true": 0.9, "false": 0.1}, "confidence": 0.9}
+    payload = {"wave_id": wave_id, "t_ms": 0, "results": {qid: answer for qid in s["wave"]}}
+    if "error" in s:
+        with test.assertRaisesRegex(ProtocolError, REVISION_ERRORS[s["error"]]):
+            revs.decode(payload, s.get("rev"))
+        return
+    revs.decode(payload, s.get("rev"))
+    test.assertEqual([q.name for q in revs.answered], s["answered"])
+
+
+class TestRevisions(unittest.TestCase):
+    def test_fixture(self):
+        cases = json.loads((FIXTURES / "revisions.json").read_text())["cases"]
+        for c in cases:
+            with self.subTest(name=c["name"]):
+                revs = QuestionRevisions([revision_question(n) for n in c["initial"]])
+                for i, s in enumerate(c["steps"]):
+                    revision_step(self, revs, s, i)
+
+
+# -- the state machine core ----------------------------------------------------
+
+
+def core_node(g, checks):
+    if "check" in g:
+        leaf = CheckLeaf(g.get("stable", 1), g["check"])
+        checks.setdefault(g["check"], []).append(leaf)
+        return leaf
+    if "sense" in g:
+        qid = g["sense"]
+
+        def test(wave):
+            v = wave.get(qid) if isinstance(wave, dict) else None
+            return v if isinstance(v, bool) else None
+
+        return SenseLeaf(g.get("via", "sense"), test, g.get("stable", STABLE_WAVES), qid)
+    if "after" in g:
+        return AfterLeaf(g["after"] * 1000, f"after {g['after']}s")
+    if "not" in g:
+        return CoreGroup("not", (core_node(g["not"], checks),))
+    kind = "all" if "all" in g else "any"
+    return CoreGroup(kind, tuple(core_node(x, checks) for x in g[kind]))
+
+
+class Replay:
+    """The core's hooks, recording what the fixture compares."""
+
+    def __init__(self):
+        self.events = []
+        self.run_id = 0
+        self.checks = {}
+        self.core = MachineCore(self, miss_ms=MISS_MS, now=0)
+
+    def run(self, run_id, act, info):
+        self.run_id = run_id
+        self.events.append({"type": "run", "act": act, "from": info["from"], "to": info["to"]})
+
+    def abort(self, _run_id):
+        self.events.append({"type": "abort"})
+
+    def miss(self, _event):
+        pass
+
+    def event(self, event):
+        if event["type"] != "armed":
+            self.events.append(event)
+
+    def add(self, s):
+        a = s["add"]
+        guard = core_node(a["when"], self.checks) if a["when"] else None
+        spec = CoreSpec(
+            from_state=None if a["from"] in ("any", "any!") else a["from"],
+            guard=guard,
+            to=a["to"],
+            label=a["label"],
+            interrupt=a["from"] == "any!",
+            act=a["label"],
+            acts=a["acts"],
+        )
+        self.core.add(spec, s["t"])
+
+    def read(self, s):
+        for name, v in s["read"].items():
+            for leaf in self.checks.get(name, []):
+                self.core.read(leaf, v)
+
+
+#: Each step key's effect on a replay.
+MACHINE_STEPS = {
+    "add": Replay.add,
+    "read": Replay.read,
+    "wave": lambda r, s: r.core.wave(s["wave"]),
+    "done": lambda r, s: r.core.done(r.run_id, s["t"]),
+    "fail": lambda r, s: r.core.done(r.run_id, s["t"], s["fail"]),
+    "action": lambda r, s: r.core.queue_action("action", s["action"]["enter"], s["t"]),
+    "at": lambda r, s: r.core.at(s["at"], s["t"]),
+    "remove": lambda r, s: r.core.remove(s["remove"], s["t"]),
+    "clear": lambda r, s: r.core.clear(s["t"]),
+    "finish": lambda r, s: r.core.finish(s["t"]),
+    "touch": lambda r, s: r.core.touch(s["t"]),
+    "changed": lambda r, _s: r.core.changed(),
+    "step": lambda _r, _s: None,
+}
+
+
+class TestMachine(unittest.TestCase):
+    def test_fixture(self):
+        cases = json.loads((FIXTURES / "machine.json").read_text())["cases"]
+        for c in cases:
+            with self.subTest(name=c["name"]):
+                replay = Replay()
+                for s in c["steps"]:
+                    for key in s:
+                        if key != "t":
+                            MACHINE_STEPS[key](replay, s)
+                    replay.core.step(s["t"])
+                self.assertEqual(replay.events, c["events"])
 
 
 if __name__ == "__main__":

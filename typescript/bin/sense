@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// `sense run` / `sense check`: the plan-line interpreter CLI (built to dist/cli.js).
+import { main } from "../dist/cli.js";
+
+process.exitCode = await main(process.argv.slice(2));

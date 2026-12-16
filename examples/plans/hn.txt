@@ -1,0 +1,5 @@
+# Open the first story's comments on Hacker News.
+go https://news.ycombinator.com/ -> "hn front page"
+in "hn front page" when has link /\d+ comments/ : c link /\d+ comments/ -> "story comments"
+in "story comments" when url "news.ycombinator.com/item?id=" : -> done
+done

@@ -29,12 +29,15 @@ import aiohttp
 
 from ._core import (
     Context,
+    Latch,
     OutOfCreditsError,
     ProtocolError,
     Question,
+    QuestionRevisions,
     SessionEvent,
     Wave,
     WaveAssembler,
+    _settle_quietly,
 )
 from ._transport import (
     MAX_INBOUND_MESSAGE_BYTES,
@@ -122,6 +125,12 @@ _RESPONSE_TERMINALS = frozenset({
     "response.incomplete",
 })
 _UNKNOWN_EVENT_RE = re.compile(r"event type\s+(\S+)\s+is not supported")
+#: Session info events that may carry the server's capabilities.
+_SESSION_INFO = frozenset({"session.created", "session.updated"})
+#: The capability of a server that applies ``session.questions.update`` without a cancel (protocol §2.1).
+DELTA_CAPABILITY = "questions.delta"
+#: Without server deltas, a removal waits this long for an add to ride along with (one re-latch, not two).
+REMOVE_DELAY_S = 3.0
 
 __all__ = ["AttachHandle", "Session", "SessionStats"]
 
@@ -244,7 +253,18 @@ class Session:
                 " seat's sustained floor; a faster request coalesces to the newest media"
                 " and just realizes fewer waves"
             )
+        #: The question registry: the set the next revision carries.
         self.questions: list[Question] = []
+        #: The question sets sent and not yet seen answered (protocol §2.1).
+        self._qrev = QuestionRevisions()
+        #: Adds and removals waiting for this tick's revision.
+        self._pending_add: dict[str, Question] = {}
+        self._pending_remove: dict[str, None] = {}
+        self._pending_latches: list[Callable[[int], None]] = []
+        self._flush_queued = False
+        self._remove_timer: asyncio.TimerHandle | None = None
+        #: The server applies ``session.questions.update`` without a cancel.
+        self._delta_capable = False
         self._closed = False
         self.stats = SessionStats()
         self._ctx = Context(session=self)
@@ -314,24 +334,160 @@ class Session:
         self.questions = []
         for q in questions:
             self._register(q)
+        self._pending_add.clear()
+        self._pending_remove.clear()
+        self._push_revision(None)
+
+    def add_questions(self, questions: Iterable[Question]) -> asyncio.Future[Latch]:
+        """Add (or replace, by name) questions without dropping the others.
+        Every add and remove made in one loop tick goes out as one revision:
+        with server deltas as ``session.questions.update`` (no cancel), else
+        as the same re-latch as :meth:`set_questions`. The future resolves at
+        the first wave that answers the revision carrying them (``ms``: the
+        re-latch cost) and fails if the server refuses it
+        (``question_invalid``) or the session closes. Needs a running loop."""
+        for q in questions:
+            self._pending_add[q.name] = q
+            self._pending_remove.pop(q.name, None)
+        latch = self._wait_revision()
+        self._queue_flush()
+        return latch
+
+    def add_question(self, question: Question) -> asyncio.Future[Latch]:
+        return self.add_questions([question])
+
+    def remove_questions(self, names: Iterable[str]) -> asyncio.Future[Latch]:
+        """Remove questions by name. With server deltas the removal goes out
+        this tick; without, it waits for the next add or ``REMOVE_DELAY_S``
+        (3 s), so it costs no re-latch of its own. Resolves at the first wave
+        of a revision without them."""
+        for name in names:
+            self._pending_remove[name] = None
+            self._pending_add.pop(name, None)
+        latch = self._wait_revision()
+        if self._delta_capable or self._pending_add:
+            self._queue_flush()
+        elif self._remove_timer is None:
+            self._remove_timer = asyncio.get_running_loop().call_later(
+                REMOVE_DELAY_S, self._flush_questions, True
+            )
+        return latch
+
+    @property
+    def answered(self) -> list[Question]:
+        """The questions the last delivered wave answered (the revision it decoded against)."""
+        return list(self._qrev.answered)
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` ran."""
+        return self._closed
+
+    @property
+    def context(self) -> Context:
+        """The session's :class:`Context`: wave history, ``when`` and ``on_wave``."""
+        return self._ctx
+
+    def _wait_revision(self) -> asyncio.Future[Latch]:
+        fut: asyncio.Future[Latch] = asyncio.get_running_loop().create_future()
+        fut.add_done_callback(_settle_quietly)
+
+        def assign(rev: int) -> None:
+            def settle(src: asyncio.Future[Latch]) -> None:
+                if fut.done():
+                    return
+                if src.exception() is not None:
+                    fut.set_exception(src.exception())
+                else:
+                    fut.set_result(src.result())
+
+            self._qrev.latch(rev).add_done_callback(settle)
+
+        self._pending_latches.append(assign)
+        return fut
+
+    def _queue_flush(self) -> None:
+        if self._flush_queued:
+            return
+        self._flush_queued = True
+        asyncio.get_running_loop().call_soon(self._flush_questions, False)
+
+    def _flush_questions(self, remove_now: bool) -> None:
+        """Apply this tick's adds (and removals, when they may go now) as one revision."""
+        self._flush_queued = False
+        removing = remove_now or self._delta_capable or bool(self._pending_add)
+        add = [q for q in self._pending_add.values() if not self._same_question(q)]
+        self._pending_add.clear()
+        remove = self._take_removals() if removing else []
+        if not add and not remove:
+            # Nothing changes: the latches settle on the revision already out.
+            if not self._pending_remove:
+                self._settle_latches(self._qrev.rev)
+            return
+        self._last_activity = time.monotonic()
+        for q in add:
+            self._register(q)
+        self.questions = [q for q in self.questions if q.name not in remove]
+        self._push_revision((add, remove))
+
+    def _take_removals(self) -> list[str]:
+        """The pending removals of registered questions, taken (the lazy-removal timer cancelled)."""
+        if self._remove_timer is not None:
+            self._remove_timer.cancel()
+            self._remove_timer = None
+        names = {q.name for q in self.questions}
+        out = [n for n in self._pending_remove if n in names]
+        self._pending_remove.clear()
+        return out
+
+    def _same_question(self, q: Question) -> bool:
+        old = next((x for x in self.questions if x.name == q.name), None)
+        return old is not None and old.to_envelope() == q.to_envelope()
+
+    def _push_revision(self, delta: tuple[list[Question], list[str]] | None) -> None:
+        """Send the registry as the next revision: a delta when the server
+        takes one, else a barge-in and the whole set (a live cadence turn
+        never ends on its own, and an envelope sent mid-response wedges the
+        lane)."""
         wire = self._wire
         if wire is None or self._closed or wire.closed:
+            # No wire: the next dial sends the whole set as a new revision.
+            self._settle_latches(self._qrev.rev + 1)
             return
-        self._barge_in()
         loop = self._loop
         if loop is None or not loop.is_running():
-            raise RuntimeError("set_questions() on a live session needs a running event loop")
+            raise RuntimeError("changing questions on a live session needs a running event loop")
+        rev = self._qrev.commit(self.questions)
+        self._settle_latches(rev)
+        if delta is not None and self._delta_capable:
+            add, remove = delta
+            update = {
+                "type": "session.questions.update",
+                "rev": rev,
+                "add": {q.name: q.to_envelope() for q in add},
+                "remove": remove,
+            }
+            loop.create_task(self._send(wire, update))
+            return
+        self._barge_in()
         loop.create_task(self._send(wire, self._session_update()))
 
+    def _settle_latches(self, rev: int) -> None:
+        assigns, self._pending_latches = self._pending_latches, []
+        for assign in assigns:
+            assign(rev)
+
     def _session_update(self) -> dict:
-        return {
-            "type": "session.update",
-            "session": {
-                "model": self.model,
-                "modalities": ["text"],
-                "instructions": json.dumps(self._envelope()),
-            },
+        """The whole set. A server that takes deltas also gets the revision it starts (protocol §2.1)."""
+        update: dict[str, Any] = {"type": "session.update"}
+        if self._delta_capable:
+            update["rev"] = self._qrev.rev
+        update["session"] = {
+            "model": self.model,
+            "modalities": ["text"],
+            "instructions": json.dumps(self._envelope()),
         }
+        return update
 
     def _envelope(self) -> dict:
         return {"questions": {q.name: q.to_envelope() for q in self.questions}, "hz": self.hz}
@@ -1012,8 +1168,12 @@ class Session:
         self._muted_keepalive.clear()  # new connection: the adapter may speak them now
         self._wake_up()  # the sender may hold queued audio
         try:
+            # A fresh server session: it advertises deltas anew, gets the whole
+            # set as a new revision, and no wave of an older one can still arrive.
+            self._delta_capable = False
+            self._qrev.reset(self.questions)
             await self._hello(wire)
-            asm = WaveAssembler(self.questions)
+            asm = WaveAssembler(self._qrev)
             asm.on_decision = self._count_decision
             self._line_buf = ""
             async for wave in self._run_wire_loop(asm, wire):
@@ -1125,12 +1285,38 @@ class Session:
                 yield wave
             self._turn_open = False
         elif kind == "error":
-            await self._handle_wire_error(asm, data, wire)
+            if not self._on_question_invalid(data):
+                await self._handle_wire_error(asm, data, wire)
         elif kind == "session.queued":
             # The WS lane's queue status (a QUIC/WebRTC dial reports its 202s
             # through _call_queued): the app sees where the dial stands.
             self._emit(**data)
-        # everything else (session.created, response.created, ...) is ignored
+        elif kind in _SESSION_INFO:
+            self._read_capabilities(data)
+        # everything else (response.created, ...) is ignored
+
+    def _read_capabilities(self, data: dict) -> None:
+        """A server that applies question deltas says so in its session info (protocol §2.1)."""
+        session = data.get("session")
+        caps = session.get("capabilities") if isinstance(session, dict) and "capabilities" in session else data.get("capabilities")
+        if isinstance(caps, list):
+            self._delta_capable = DELTA_CAPABILITY in caps
+
+    def _on_question_invalid(self, data: dict) -> bool:
+        """The server refused a question revision: it keeps the previous one,
+        so the registry rolls back to it and the revision's latches fail.
+        Returns False for any other error."""
+        err = data.get("error")
+        if not isinstance(err, dict) or err.get("code") != "question_invalid":
+            return False
+        self.stats.errors += 1
+        rev = next((r for r in (err.get("rev"), data.get("rev")) if isinstance(r, int)), self._qrev.rev)
+        message = err.get("message") if isinstance(err.get("message"), str) else f"question revision {rev} refused"
+        kept = self._qrev.refuse(rev, ProtocolError(f"question_invalid: {message}"))
+        if kept is not None:
+            self.questions = list(kept)
+        log.error("[sense] question revision %s refused: %s", rev, message)
+        return True
 
     async def _complete_turn(self, asm: WaveAssembler) -> AsyncIterator[Wave]:
         """Flush any pending decision line, then flush the assembler."""
@@ -1243,6 +1429,10 @@ class Session:
         (firing its ``on_cancel`` hook) BEFORE tearing down the wire, so a
         reply never completes after the app believes the session is dead."""
         self._closed = True
+        if self._remove_timer is not None:
+            self._remove_timer.cancel()
+            self._remove_timer = None
+        self._qrev.close(ProtocolError("session closed"))
         pumps, self._pumps = self._pumps, []
         for t in pumps:
             t.cancel()

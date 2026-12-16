@@ -14,6 +14,7 @@ The Sense SDK gives you one unified surface for perception, decision-making, and
 - [Python example walk-through](#python-example-walk-through)
 - [TypeScript example walk-through](#typescript-example-walk-through)
 - [Reconnects](#reconnects)
+- [State machines and plans](#state-machines-and-plans)
 - [Next steps](#next-steps)
 
 ## Get started (with Python or TypeScript)
@@ -316,6 +317,39 @@ try {
 
 ## Reconnects
 If the connection to Sense ends mid-session, the SDK dials a fresh one on its own and keeps your questions. `session.state` reads `connecting`, `live`, `reconnecting`, `closed` or `failed`, and the transitions arrive as `lane_ended`, `reconnected` and `redial_failed` events on `session.onEvent(handler)` (TypeScript) or `session.on_event(handler)` (Python), so your UI can say so. See the package READMEs for a snippet.
+
+## State machines and plans
+A `Machine` moves an app between named states when a guard holds: a Sense question about the screen (`seen`), something the caller said (`heard`), an app check such as a DOM read (`check`), or a timeout (`after`). Transitions can run an action, `any` transitions apply in every state, and `any!` transitions cancel the running action. The machine adds the questions its guards need to the session and removes them when no transition uses them; a server that supports question deltas applies them without restarting the answer stream (see [the protocol](docs/protocol.md) §2.1).
+
+```python
+from sense import Machine, MachineOptions, check
+
+m = Machine(session, MachineOptions(initial="inbox"))
+draft_open = m.noul("draft_open", instructions="Is an email draft open on screen?")
+m.in_("inbox").when(draft_open).to("composing")
+m.in_("composing").when(check(lambda: page_says_sent()), notify_sent).to("done")
+outcome = await m.settled()  # outcome.end: done, stopped, missed, failed or escalated
+```
+
+```ts
+import { Machine, check } from "@urun-sh/sense";
+
+const m = new Machine(session, { initial: "inbox" });
+const draftOpen = m.noul("draft_open", { instructions: "Is an email draft open on screen?" });
+m.in("inbox").when(draftOpen.eq(true)).to("composing");
+m.in("composing").when(check(() => pageSaysSent()), notifySent).to("done");
+const outcome = await m.settled();
+```
+
+Both packages also install a `sense` command that runs a plan written as lines, one action or transition per line ([example](examples/plans/hn.txt)):
+
+```bash
+sense check plan.txt                     # parse, print each line in its canonical form
+sense run plan.txt --executor stdout     # dry run: walk the plan, act on nothing
+sense run plan.txt --url https://news.ycombinator.com/   # act in Chromium through Playwright
+```
+
+`sense run` reads stdin when no file is given, so a planner can stream lines into a running plan. Sense guards in plans (`"Is a draft open?"`) need `--sense` and `URUN_API_KEY`. Its events go to stdout as JSON lines; the exit code says how the run ended (0 done, 1 failed, 3 escalated, 4 missed, 5 stopped). The Playwright executor needs Playwright: `pip install 'urun-sense[browser]'` or `npm i playwright`, then `playwright install chromium`.
 
 ## Next steps
 Beyond this example, the SDK also has predicates + edge-triggered handlers and a per-wave observer. In TypeScript: `app.when(pred, handler)` and `app.onWave(handler)`. In Python both are decorators that return the function unchanged:
