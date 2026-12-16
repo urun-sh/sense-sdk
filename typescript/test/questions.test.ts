@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
-import { ProtocolError, Question, Session } from "../src/index.ts";
+import { ProtocolError, Question, Sense, Session } from "../src/index.ts";
 
 /** A wire that records what the session sends and lets the test play server events. */
 class FakeWire {
@@ -210,5 +210,25 @@ describe("video questions (modality video, protocol §6.5)", () => {
     expect(waves).toEqual([["said", "screen"]]);
     expect(s.stats.protocolErrors).toBe(0);
     await s.close();
+  });
+});
+
+describe("session params (protocol §2)", () => {
+  async function firstUpdate(params?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const w = new FakeWire();
+    const s = new Session({ apiKey: "k", params, wireFactory: () => Promise.resolve(w as never) });
+    await s.connect();
+    const update = w.sent.find((m) => m.type === "session.update")! as { session: Record<string, unknown> };
+    await s.close();
+    return update.session;
+  }
+
+  test("the model's own settings ride session.update only when given", async () => {
+    expect((await firstUpdate({ visual_frames: 1 })).params).toEqual({ visual_frames: 1 });
+    expect("params" in (await firstUpdate())).toBe(false);
+  });
+
+  test("an app's params reach every session it opens", () => {
+    expect(new Sense({ apiKey: "k", params: { visual_frames: 1 } }).session().params).toEqual({ visual_frames: 1 });
   });
 });

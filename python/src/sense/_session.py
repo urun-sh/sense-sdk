@@ -21,7 +21,7 @@ import time
 import urllib.parse
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -236,6 +236,7 @@ class Session:
         transport: str = "auto",
         *,
         allow_insecure: bool = False,
+        params: Mapping[str, Any] | None = None,
     ) -> None:
         if transport not in ("auto", "quic", "webrtc", "ws"):
             raise ValueError(f"unknown transport {transport!r}; expected auto|quic|webrtc|ws")
@@ -246,6 +247,11 @@ class Session:
             allow_insecure=allow_insecure,
         )
         self.model = model
+        #: The model's own session settings (``session.params``, protocol §2), sent with
+        #: every ``session.update``; the server validates them against the model's
+        #: advertised params_schema. Sense: ``{"visual_frames": 1}`` answers video
+        #: questions on every wave from the newest changed frame (§6.5).
+        self.params = dict(params) if params is not None else None
         self.hz = float(hz)
         if not math.isfinite(self.hz) or not 0 < self.hz <= self.MAX_HZ:
             raise ValueError(
@@ -487,6 +493,8 @@ class Session:
             "modalities": ["text"],
             "instructions": json.dumps(self._envelope()),
         }
+        if self.params is not None:
+            update["session"]["params"] = self.params
         return update
 
     def _envelope(self) -> dict:
