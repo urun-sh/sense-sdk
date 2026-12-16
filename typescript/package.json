@@ -23,6 +23,7 @@
     "LICENSE"
   ],
   "bin": {
+    "sense": "./bin/sense",
     "sense-cheese-demo": "./bin/sense-cheese-demo"
   },
   "repository": {
@@ -59,5 +60,13 @@
   },
   "optionalDependencies": {
     "@fails-components/webtransport-transport-http3-quiche": "^1.6.12"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.40"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
   }
 }

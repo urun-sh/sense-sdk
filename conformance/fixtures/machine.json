@@ -300,6 +300,22 @@
       ]
     },
     {
+      "name": "an entering action written before the transitions is where the machine starts",
+      "steps": [
+        {"t": 0, "action": {"enter": "front"}},
+        {"t": 0, "add": {"from": "front", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 100, "done": true},
+        {"t": 200, "read": {"x": true}}
+      ],
+      "events": [
+        {"type": "run", "act": "action", "from": null, "to": "front"},
+        {"type": "entered", "state": "front", "from": null, "at": 100},
+        {"type": "met", "from": "front", "guard": "x", "via": "dom", "at": 200},
+        {"type": "fired", "from": "front", "to": "b", "any": false, "via": "dom", "guard": "x", "leadMs": 100, "actMs": 0, "at": 200},
+        {"type": "entered", "state": "b", "from": "front", "at": 200}
+      ]
+    },
+    {
       "name": "transitions added and removed while the machine runs",
       "steps": [
         {"t": 0, "at": "a"},

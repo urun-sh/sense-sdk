@@ -44,3 +44,7 @@ export type {
 } from "./machine.ts";
 export { parseLine, formatLine, formatWhen, formatTo, fillSlots, isPattern, namePattern, LineSplitter, GO_BACK, MAX_TEXT } from "./lines.ts";
 export type { Line, ActionLine, Look, Target, To, When } from "./lines.ts";
+export { Interpreter, CONFIRM_GATE, questionName } from "./interpreter.ts";
+export type { ActResult, ExecLine, Executor, InterpreterEvent, InterpreterOptions } from "./interpreter.ts";
+export { noopExecutor, dryRunExecutor } from "./executors.ts";
+export { playwrightExecutor, type PlaywrightOptions } from "./playwright.ts";

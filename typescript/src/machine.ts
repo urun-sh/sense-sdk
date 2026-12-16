@@ -9,7 +9,7 @@
 import type { Predicate, Subject } from "./predicate.ts";
 import { Question, type NoulCriteria } from "./question.ts";
 import type { Session } from "./session.ts";
-import type { Wave } from "./wave.ts";
+import { Wave } from "./wave.ts";
 
 /** How long the machine waits with nothing firing before it checks for a jump or reports a miss. */
 export const MISS_MS = 4_000;
@@ -219,8 +219,13 @@ export class MachineCore {
     if (tr.to !== null && !RESERVED[tr.to]) this.name(tr.to);
     this.lastProgress = now;
     // With no `at` and no entering action, the machine starts in the first transition's from-state.
-    if (tr.from !== null && this.state === null && this.end === null) this.enter(tr.from, now, false, "start");
+    if (tr.from !== null && this.state === null && this.end === null && !this.entering()) this.enter(tr.from, now, false, "start");
     return tr;
+  }
+
+  /** Whether a queued or running action will enter a state. */
+  private entering(): boolean {
+    return (this.running?.enter ?? null) !== null || this.queue.some((q) => q.enter !== null);
   }
 
   /** Drop one transition. */
@@ -740,8 +745,12 @@ export class Machine {
     return this.core.state;
   }
 
-  /** A yes/no Sense question the machine owns: added to the session when a transition uses it. */
+  /** A yes/no Sense question the machine owns: added to the session when a transition uses it. A name the app
+   * registered itself cannot be owned (removing it with the last transition would take it from the app). */
   noul(name: string, init: { instructions: string; criteria?: NoulCriteria }): Question {
+    if (!this.owned.has(name) && this.session?.questions.some((q) => q.name === name)) {
+      throw new Error(`question "${name}" is registered by the app; the machine cannot own it`);
+    }
     const q = new Question({ name, kind: "noul", instructions: init.instructions, criteria: init.criteria });
     this.owned.set(name, q);
     return q;
@@ -853,10 +862,9 @@ export class Machine {
     for (const id of ids) qids.add(id);
     const pred = g.pred;
     const test = (wave: unknown): boolean | undefined => {
-      const w = wave as Wave;
-      if (!ids.every((id) => w.has(id))) return undefined;
+      if (!(wave instanceof Wave) || !ids.every((id) => wave.has(id))) return undefined;
       try {
-        return pred(w);
+        return pred(wave);
       } catch {
         return undefined;
       }
