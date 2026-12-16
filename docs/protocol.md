@@ -95,6 +95,8 @@ Score criteria must be the ordered description array, not a prose string: the le
 
 Questions are unconditional within a wave. The SDK envelope does not send `when` or `depends_on`; SDK predicates and `when` handlers run client-side after decisions arrive.
 
+A question may add `"modality": "video"`: the server answers it from the video stream alone, on a wave it runs for each new frame, instead of on the audio-cadence waves (§6.5).
+
 ### Session.update constraints
 
 The SDK sends `model`, `modalities`, and `instructions`, plus `rev` when the server takes question deltas (§2.1). Do not assume arbitrary OpenAI session fields or application metadata are forwarded to the model. TypeScript's `setQuestions()` replaces the registry, cancels the active response, and sends an updated registration for the next turn.
@@ -276,6 +278,12 @@ Both SDKs bound what a remote endpoint can make them buffer:
 - Wave history is capped at 512 waves. TypeScript also holds at most 512 undelivered waves for `run()`/`waves()`, dropping the oldest.
 - Outbound media buffered client-side is bounded: Python keeps ~60 s of audio per source while disconnected and the last 256 text items; TypeScript keeps ~60 s per named audio source. The oldest entries are dropped first.
 - A QUIC answer without certificate hashes is refused in both SDKs.
+
+### 6.5 Video questions and visual waves
+
+A server that splits by modality answers the questions registered with `"modality": "video"` on a **visual wave** for each new video frame (§5.2): a frame byte-identical to the previous one starts none. Its decision records carry `"wave": "visual"`. The other questions keep answering on the audio-cadence waves. Each wave then answers its own set: a visual wave every video question, an audio wave every other question; the completeness invariant (§6.2) holds per set.
+
+Both SDKs assemble visual records apart from audio records, and deliver a visual wave as soon as it answers every video question, since the next one may not come until the screen changes. A wave delivered this way carries only its own set: read a question only when the wave has it (`wave.has(...)` / `name in wave`). A `when` predicate that reads a question the wave lacks is not evaluated on that wave, so its edge state carries over to the next wave of the predicate's own set. A server that does not split answers every question, video ones included, on each audio-cadence wave; both SDKs decode those waves against the whole set.
 
 ## 7. Errors
 

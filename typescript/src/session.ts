@@ -5,7 +5,7 @@ import { checkBaseUrl, connectWire, DialRefused } from "./transport.ts";
 import type { Transport, Wire, WireDialer } from "./transport.ts";
 import { Question, instructionsEnvelope } from "./question.ts";
 import { Wave } from "./wave.ts";
-import { QuestionRevisions, type Latch } from "./revisions.ts";
+import { QuestionRevisions, waveSets, type Latch } from "./revisions.ts";
 import { Context } from "./context.ts";
 import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
 
@@ -45,6 +45,13 @@ function decisionEvent(line: string): { ev: Record<string, unknown>; rev: number
 function mediaTime(ev: Record<string, unknown>): number | undefined {
   if (typeof ev.audio_t_ms === "number") return ev.audio_t_ms;
   return typeof ev.t_ms === "number" ? ev.t_ms : undefined;
+}
+
+/** One wave being assembled: its decision lines by question, the `rev` tag the server sent, its media time. */
+interface Assembly {
+  answers: Map<string, Record<string, unknown>>;
+  rev: number | undefined;
+  tMs: number;
 }
 
 /** Waves held for run()/waves() consumers; the oldest is dropped beyond this
@@ -191,8 +198,11 @@ export class Session {
   private transcript = "";
   private waveQueue: Wave[] = [];
   private waveWaiters: ((w: Wave | null) => void)[] = [];
-  private accumulator = new Map<string, Record<string, unknown>>();
-  private accTMs = 0;
+  /** The waves being assembled (§6.3): audio-cadence and per-frame visual (§6.5) lines arrive on one stream. */
+  private readonly assembly: Record<"audio" | "visual", Assembly> = {
+    audio: { answers: new Map(), rev: undefined, tMs: 0 },
+    visual: { answers: new Map(), rev: undefined, tMs: 0 },
+  };
   private turnOpen = false;
   private audioPending = false;
   private inputSinceTurn = 0;
@@ -207,8 +217,6 @@ export class Session {
   private removeTimer: ReturnType<typeof setTimeout> | null = null;
   /** The server applies `session.questions.update` without a cancel. */
   private deltaCapable = false;
-  /** The `rev` tag of the wave being assembled, when the server sends one. */
-  private accRev: number | undefined = undefined;
   private eventListeners: ((ev: SessionEvent) => void)[] = [];
   /** The current lane has delivered a wave. */
   private answering = false;
@@ -581,7 +589,8 @@ export class Session {
         max_output_tokens: TURN_TOKEN_BUDGET,
       },
     });
-    this.accumulator.clear();
+    this.assembly.audio.answers.clear();
+    this.assembly.visual.answers.clear();
     this.turnOpen = true;
     this.inputSinceTurn = 0;
     this.stats.turns++;
@@ -675,7 +684,8 @@ export class Session {
     // A fresh server session: it advertises deltas anew, gets the whole set,
     // and no wave of an older revision can still arrive.
     this.deltaCapable = false;
-    this.accRev = undefined;
+    this.assembly.audio.rev = undefined;
+    this.assembly.visual.rev = undefined;
     this.qrev.reset(this.registry);
     // A fresh server session has no in-flight response: a backoff earned on
     // the old wire must not delay the first turn on the new one.
@@ -784,7 +794,8 @@ export class Session {
       this.transcript = "";
       this.oneShotText = [];
     }
-    this.accumulator.clear();
+    this.assembly.audio.answers.clear();
+    this.assembly.visual.answers.clear();
     this.stats.reconnects++;
     return healing;
   }
@@ -895,6 +906,7 @@ export class Session {
 
   private onTurnCompleted(): void {
     this.flushAccumulator();
+    this.flushAccumulator(undefined, true);
     this.turnOpen = false;
   }
 
@@ -1013,43 +1025,60 @@ export class Session {
   }
 
   /** §6.3 client-side wave assembly: one decision line per question per wave;
-   * a repeat qid closes the previous wave. */
+   * a repeat qid closes the previous wave. A visual wave (`wave: "visual"`,
+   * §6.5) assembles apart and is delivered the moment it answers every video
+   * question: the next one comes only with the next new frame. */
   private onDecisionLine(line: string): void {
     const parsed = decisionEvent(line);
     if (!parsed) return;
     const { ev, rev } = parsed;
+    const visual = ev.wave === "visual";
     if (ev.event === "sense.wave") {
-      this.flushAccumulator(rev);
+      this.flushAccumulator(rev, visual);
       return;
     }
     const qid = String(ev.id ?? ev.question ?? "");
-    if (!qid) return;
-    if (this.accumulator.has(qid)) this.flushAccumulator();
-    this.accumulator.set(qid, ev);
-    this.accRev ??= rev;
-    this.accTMs = mediaTime(ev) ?? this.accTMs;
+    if (qid) this.assemble(qid, ev, rev, visual);
+  }
+
+  /** Adds one decision line to its wave; a visual wave is delivered the moment it answers every video question. */
+  private assemble(qid: string, ev: Record<string, unknown>, rev: number | undefined, visual: boolean): void {
+    const a = this.assembly[visual ? "visual" : "audio"];
+    if (a.answers.has(qid)) this.flushAccumulator(undefined, visual);
+    a.answers.set(qid, ev);
+    a.rev ??= rev;
+    a.tMs = mediaTime(ev) ?? a.tMs;
     this.stats.decisions++;
+    if (visual) this.flushCompleteVisual();
+  }
+
+  /** Deliver the visual wave once it answers every video question of the current set. */
+  private flushCompleteVisual(): void {
+    const answers = this.assembly.visual.answers;
+    const video = waveSets(this.qrev.current, true)[0]!;
+    if (video.length === answers.size && video.every((q) => answers.has(q.name))) this.flushAccumulator(undefined, true);
   }
 
   /** Decode and deliver the accumulated wave; `boundaryRev` is the revision its `sense.wave` boundary carried. */
-  private flushAccumulator(boundaryRev?: number): void {
-    if (this.accumulator.size === 0) return;
+  private flushAccumulator(boundaryRev?: number, visual = false): void {
+    const a = this.assembly[visual ? "visual" : "audio"];
+    if (a.answers.size === 0) return;
     const payload = {
       wave_id: this.waveSeq,
-      t_ms: this.accTMs,
-      results: Object.fromEntries(this.accumulator) as Record<string, unknown>,
+      t_ms: a.tMs,
+      results: Object.fromEntries(a.answers) as Record<string, unknown>,
     };
-    this.accumulator.clear();
-    const tag = this.accRev ?? boundaryRev;
-    this.accRev = undefined;
+    a.answers.clear();
+    const tag = a.rev ?? boundaryRev;
+    a.rev = undefined;
     try {
-      const wave = this.qrev.decode(payload, tag);
+      const wave = this.qrev.decode(payload, tag, Date.now(), visual);
       this.waveSeq++;
       this.stats.waves++;
       this.deliver(wave);
     } catch (err) {
       if (err instanceof ProtocolError) {
-        // A wave that does not answer every registered question is a
+        // A wave that does not answer every question of its set is a
         // protocol error: log it, count it, and drop the partial group.
         // Never treat it as false/hold or let one partial wave kill the session.
         this.stats.protocolErrors++;

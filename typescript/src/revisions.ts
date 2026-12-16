@@ -23,12 +23,21 @@ interface Waiter {
   reject: (err: Error) => void;
 }
 
+/** The question sets one wave of a revision may answer (protocol §6.5): a
+ * visual wave answers the `modality: "video"` questions; an audio wave the
+ * others, or every question on a server that does not split by modality. */
+export function waveSets(questions: readonly Question[], visual: boolean): (readonly Question[])[] {
+  const video = questions.filter((q) => q.modality === "video");
+  if (visual) return [video];
+  return video.length ? [questions, questions.filter((q) => q.modality !== "video")] : [questions];
+}
+
 /**
  * The revisions a session has sent and not yet seen answered, newest last.
  * A wave decodes against the revision it answers: the one the server tags
- * (`rev`), else the newest whose question names equal the wave's answer ids.
- * Completeness (protocol §6.2) holds per revision: a wave that answers no
- * pending revision completely is still a protocol error.
+ * (`rev`), else the newest with a wave set (`waveSets`) whose names equal the
+ * wave's answer ids. Completeness (protocol §6.2) holds per wave set: a wave
+ * that answers no pending revision's set completely is still a protocol error.
  */
 export class QuestionRevisions {
   private revs: Revision[];
@@ -80,18 +89,22 @@ export class QuestionRevisions {
     return p;
   }
 
-  /** Decode one assembled wave. `tag` is the server's `rev`, when it sent one; a tag that names no pending
-   * revision (a server that numbers its own) falls back to matching the answer ids. */
-  decode(payload: { wave_id: number; t_ms: number; results: Record<string, unknown> }, tag?: number, now = Date.now()): Wave {
+  /** Decode one assembled wave; `visual` for a per-frame visual wave (§6.5). `tag` is the server's `rev`, when it
+   * sent one; a tag that names no pending revision (a server that numbers its own) falls back to matching the answer ids. */
+  decode(payload: { wave_id: number; t_ms: number; results: Record<string, unknown> }, tag?: number, now = Date.now(), visual = false): Wave {
     const ids = Object.keys(payload.results);
+    const exact = (qs: readonly Question[]) => qs.length === ids.length && qs.every((q) => q.name in payload.results);
     const tagged = tag === undefined ? [] : this.revs.filter((r) => r.rev === tag);
-    const candidates = tagged.length
-      ? tagged
-      : this.revs.filter((r) => r.questions.length === ids.length && r.questions.every((q) => q.name in payload.results)).reverse();
+    const candidates = tagged.length ? tagged : this.revs.filter((r) => waveSets(r.questions, visual).some(exact)).reverse();
+    // Each candidate revision's wave sets, the ones these ids answer exactly first.
+    const tries = candidates.flatMap((r) => {
+      const sets = waveSets(r.questions, visual);
+      return [...sets.filter(exact), ...sets.filter((s) => !exact(s))].map((qs) => ({ r, qs }));
+    });
     let firstErr: unknown;
-    for (const r of candidates) {
+    for (const { r, qs } of tries) {
       try {
-        const wave = Wave.decode(r.questions, payload);
+        const wave = Wave.decode(qs, payload);
         this.answer(r, now);
         return wave;
       } catch (err) {
@@ -101,7 +114,7 @@ export class QuestionRevisions {
     }
     if (firstErr !== undefined) throw firstErr;
     // No revision has exactly these ids: report against the newest.
-    return Wave.decode(this.current, payload);
+    return Wave.decode(waveSets(this.current, visual)[0]!, payload);
   }
 
   private answer(r: Revision, now: number): void {

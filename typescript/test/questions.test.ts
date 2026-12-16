@@ -149,3 +149,66 @@ describe("question revisions", () => {
     await s.close();
   });
 });
+
+describe("video questions (modality video, protocol §6.5)", () => {
+  const screen = new Question({ name: "screen", kind: "noul", instructions: "Is the dialog shown?", modality: "video" });
+
+  async function openSplit(): Promise<{ s: Session; w: FakeWire; waves: string[][]; first: Record<string, unknown> }> {
+    const w = new FakeWire();
+    const s = new Session({ apiKey: "k", questions: [noul("said"), screen], wireFactory: () => Promise.resolve(w as never) });
+    await s.connect();
+    const first = w.sent.find((m) => m.type === "session.update")!;
+    const waves: string[][] = [];
+    s.context.onWave((ctx) => waves.push(ctx.latest()!.questionIds().sort()));
+    return { s, w, waves, first };
+  }
+
+  /** Decision lines with no boundary; `p` is P(true) of every answer. */
+  function lines(w: FakeWire, names: string[], p: number, visual: boolean): void {
+    const out = names.map((id) =>
+      JSON.stringify({ event: "sense.decision", id, t_ms: 0, choice: p > 0.5, probabilities: { true: p, false: 1 - p }, confidence: Math.max(p, 1 - p), ...(visual ? { wave: "visual" } : {}) }),
+    );
+    w.emit({ type: "response.output_text.delta", delta: `${out.join("\n")}\n` });
+  }
+
+  test("the envelope marks only the video question", async () => {
+    const { s, first } = await openSplit();
+    const questions = JSON.parse(String((first.session as Record<string, unknown>).instructions)).questions;
+    expect(questions.screen.modality).toBe("video");
+    expect("modality" in questions.said).toBe(false);
+    await s.close();
+  });
+
+  test("a visual wave is delivered on its own line, and audio waves answer the other questions", async () => {
+    const { s, w, waves } = await openSplit();
+    lines(w, ["said"], 0.1, false);
+    lines(w, ["screen"], 0.9, true);
+    // No later line: the per-frame wave must not wait for the next one.
+    expect(waves).toEqual([["screen"]]);
+    lines(w, ["said"], 0.1, false);
+    expect(waves).toEqual([["screen"], ["said"]]);
+    expect(s.stats.protocolErrors).toBe(0);
+    await s.close();
+  });
+
+  test("a when() on a video question fires once across the audio waves between frames", async () => {
+    const { s, w } = await openSplit();
+    let fired = 0;
+    s.context.when(screen.p.gte(0.5), () => void fired++);
+    lines(w, ["screen"], 0.9, true);
+    for (let i = 0; i < 3; i++) lines(w, ["said"], 0.1, false);
+    lines(w, ["said"], 0.1, false);
+    lines(w, ["screen"], 0.9, true);
+    expect(fired).toBe(1);
+    await s.close();
+  });
+
+  test("a server that does not split answers every question on one wave", async () => {
+    const { s, w, waves } = await openSplit();
+    lines(w, ["said", "screen"], 0.9, false);
+    lines(w, ["said"], 0.1, false);
+    expect(waves).toEqual([["said", "screen"]]);
+    expect(s.stats.protocolErrors).toBe(0);
+    await s.close();
+  });
+});

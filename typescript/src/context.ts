@@ -2,7 +2,7 @@
  * edge-triggered when, keyed background runs). */
 import type { Predicate } from "./predicate.ts";
 import type { Wave, Result } from "./wave.ts";
-import { errMessage } from "./errors.ts";
+import { ProtocolError, errMessage } from "./errors.ts";
 
 export type WaveHandler = (ctx: Context) => void;
 
@@ -44,11 +44,14 @@ function fire(handler: WaveHandler, ctx: Context): void {
 }
 
 /** Evaluate an app predicate. One that throws (e.g. it reads an option the
- * server omitted) must not end the session; it counts as false this wave. */
-function evalPredicate(pred: Predicate, wave: Wave): boolean {
+ * server omitted) must not end the session; it counts as false this wave.
+ * One that reads a question this wave does not carry (an audio wave for a
+ * video question, §6.5) has no answer here: undefined. */
+function evalPredicate(pred: Predicate, wave: Wave): boolean | undefined {
   try {
     return pred(wave);
   } catch (err) {
+    if (err instanceof ProtocolError && err.code === "unknown_question") return undefined;
     console.error(`[sense] predicate failed; treating as false: ${errMessage(err)}`);
     return false;
   }
@@ -76,6 +79,7 @@ export class Context {
     for (const h of this.whens) {
       if (h.cancelled) continue;
       const now = evalPredicate(h.pred, wave);
+      if (now === undefined) continue;
       if (now && h.prev !== true) fire(h.handler, this);
       h.prev = now;
     }

@@ -314,7 +314,7 @@ def test_jev_shape_only():
         ]
         assert params[0].name == "name" and params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
         assert all(
-            p.name in ("instructions", "criteria") and p.kind is inspect.Parameter.KEYWORD_ONLY
+            p.name in ("instructions", "criteria", "modality") and p.kind is inspect.Parameter.KEYWORD_ONLY
             for p in params[1:]
         )
 

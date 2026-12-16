@@ -1053,9 +1053,9 @@ class Session:
             self._protocol_error(exc)
             return None
 
-    def _flush(self, asm: WaveAssembler) -> Wave | None:
+    def _flush(self, asm: WaveAssembler, visual: bool) -> Wave | None:
         try:
-            return asm.flush()
+            return asm.flush(visual=visual)
         except ProtocolError as exc:
             self._protocol_error(exc)
             return None
@@ -1319,17 +1319,18 @@ class Session:
         return True
 
     async def _complete_turn(self, asm: WaveAssembler) -> AsyncIterator[Wave]:
-        """Flush any pending decision line, then flush the assembler."""
+        """Flush any pending decision line, then flush the assembler's audio and visual waves."""
         if self._line_buf.strip():
             wave = self._feed_line(asm, self._line_buf)
             self._line_buf = ""
             if wave is not None:
                 self._accept(wave)
                 yield wave
-        wave = self._flush(asm)
-        if wave is not None:
-            self._accept(wave)
-            yield wave
+        for visual in (False, True):
+            wave = self._flush(asm, visual)
+            if wave is not None:
+                self._accept(wave)
+                yield wave
 
     async def _handle_wire_error(self, asm: WaveAssembler, data: dict, wire) -> None:
         """Handle an error event from the server. Raises ``_LaneDead`` on session_gone."""

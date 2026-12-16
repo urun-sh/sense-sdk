@@ -212,3 +212,57 @@ async def test_session_update_carries_the_revision_once_the_server_takes_deltas(
         update = live.w.sent[-1]
         assert update["type"] == "session.update"
         assert update["rev"] == live.s._qrev.rev
+
+
+# -- video questions: per-frame visual waves (protocol §6.5) ---------------------
+
+SCREEN = Question("screen", QuestionKind.NOUL, instructions="Is the dialog shown?", modality="video")
+
+
+def decisions(names: list[str], p: float, visual: bool) -> list[str]:
+    """Decision lines (no boundary) answering ``names`` with P(true) ``p``."""
+    extra = {"wave": "visual"} if visual else {}
+    return [
+        json.dumps({"event": "sense.decision", "id": n, "t_ms": 0, "choice": p > 0.5,
+                    "probabilities": {"true": p, "false": 1 - p}, "confidence": 0.9, **extra})
+        for n in names
+    ]
+
+
+def test_envelope_marks_only_the_video_question():
+    assert SCREEN.to_envelope()["modality"] == "video"
+    assert "modality" not in noul("said").to_envelope()
+    with pytest.raises(ValueError):
+        Question("x", QuestionKind.NOUL, instructions="x?", modality="audio")
+
+
+def test_a_visual_wave_is_delivered_on_its_own_line_and_audio_waves_answer_the_rest():
+    asm = WaveAssembler([noul("said"), SCREEN])
+    assert asm.feed_line(decisions(["said"], 0.1, False)[0]) is None
+    wave = asm.feed_line(decisions(["screen"], 0.9, True)[0])
+    assert wave is not None and sorted(wave.results) == ["screen"]
+    wave = asm.feed_line(decisions(["said"], 0.1, False)[0])
+    assert wave is not None and sorted(wave.results) == ["said"]
+
+
+def test_a_when_on_a_video_question_fires_once_across_the_audio_waves_between_frames():
+    from sense._core import Context
+
+    asm = WaveAssembler([noul("said"), SCREEN])
+    ctx = Context()
+    fired: list[int] = []
+    ctx.when(SCREEN.p >= 0.5, lambda _c: fired.append(1))
+    lines = decisions(["screen"], 0.9, True) + decisions(["said"], 0.1, False) * 4 + decisions(["screen"], 0.9, True)
+    for line in lines:
+        wave = asm.feed_line(line)
+        if wave is not None:
+            ctx._ingest(wave)
+    assert fired == [1]
+
+
+def test_a_server_that_does_not_split_answers_every_question_on_one_wave():
+    asm = WaveAssembler([noul("said"), SCREEN])
+    assert asm.feed_line(decisions(["said"], 0.9, False)[0]) is None
+    assert asm.feed_line(decisions(["screen"], 0.9, False)[0]) is None
+    wave = asm.feed_line(decisions(["said"], 0.1, False)[0])
+    assert wave is not None and sorted(wave.results) == ["said", "screen"]
