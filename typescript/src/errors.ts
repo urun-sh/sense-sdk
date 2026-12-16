@@ -8,6 +8,7 @@ export type ProtocolErrorCode =
   | "empty_buffer"
   | "frame_too_large"
   | "session_gone"
+  | "question_invalid"
   | "protocol";
 
 /** @internal Message of an unknown thrown value, for logs. */

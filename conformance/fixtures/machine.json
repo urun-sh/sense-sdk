@@ -1,0 +1,367 @@
+{
+  "about": "State machine rules (MachineCore), replayed with a fake clock. Each step happens at `t` ms, then the core steps at `t`. Guards: {check: name, stable?} is an app check fed by `read`, {sense: qid, via?: said, stable?} reads each `wave` (an absent qid is unknown), {after: s}, {all: []}, {any: []}, {not: g}. `from` any/any! are the any forms; `to` null stays. `done`/`fail` end the running action. Events: the core's events except `armed`, plus `run` (an action started, with the transition label or `action`) and `abort`.",
+  "cases": [
+    {
+      "name": "the first from-state starts the machine; a check fires its transition; done ends at a state with no transitions",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": true, "to": "b", "label": "x"}},
+        {"t": 100, "read": {"x": false}},
+        {"t": 200, "read": {"x": true}},
+        {"t": 450, "done": true},
+        {"t": 500, "finish": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 200},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "dom", "guard": "x", "leadMs": 200, "actMs": 0, "at": 200},
+        {"type": "run", "act": "x", "from": "a", "to": "b"},
+        {"type": "entered", "state": "b", "from": "a", "at": 450},
+        {"type": "ended", "end": "done", "state": "b", "at": 500}
+      ]
+    },
+    {
+      "name": "a transition re-fires only after its guard was seen false",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": true, "to": null, "label": "x"}},
+        {"t": 100, "read": {"x": true}},
+        {"t": 200, "done": true},
+        {"t": 300, "read": {"x": true}},
+        {"t": 400, "read": {"x": false}},
+        {"t": 500, "read": {"x": true}},
+        {"t": 600, "done": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "a", "any": false, "via": "dom", "guard": "x", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "run", "act": "x", "from": "a", "to": "a"},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 500},
+        {"type": "fired", "from": "a", "to": "a", "any": false, "via": "dom", "guard": "x", "leadMs": 500, "actMs": 0, "at": 500},
+        {"type": "run", "act": "x", "from": "a", "to": "a"}
+      ]
+    },
+    {
+      "name": "a transition with no guard fires once per entry",
+      "steps": [
+        {"t": 0, "at": "a"},
+        {"t": 0, "add": {"from": "a", "when": null, "acts": true, "to": "b", "label": ""}},
+        {"t": 0, "add": {"from": "b", "when": {"check": "y"}, "acts": false, "to": "a", "label": "y"}},
+        {"t": 50, "done": true},
+        {"t": 100, "read": {"y": true}},
+        {"t": 150, "done": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "", "via": "entry", "at": 0},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "entry", "guard": "", "leadMs": 0, "actMs": 0, "at": 0},
+        {"type": "run", "act": "", "from": "a", "to": "b"},
+        {"type": "entered", "state": "b", "from": "a", "at": 50},
+        {"type": "met", "from": "b", "guard": "y", "via": "dom", "at": 100},
+        {"type": "fired", "from": "b", "to": "a", "any": false, "via": "dom", "guard": "y", "leadMs": 50, "actMs": 0, "at": 100},
+        {"type": "entered", "state": "a", "from": "b", "at": 100},
+        {"type": "met", "from": "a", "guard": "", "via": "entry", "at": 150},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "entry", "guard": "", "leadMs": 50, "actMs": 0, "at": 150},
+        {"type": "run", "act": "", "from": "a", "to": "b"}
+      ]
+    },
+    {
+      "name": "any transitions fire before the state's own, each as written",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "own", "label": "own"}},
+        {"t": 0, "add": {"from": "any", "when": {"check": "x"}, "acts": false, "to": "first", "label": "first any"}},
+        {"t": 0, "add": {"from": "any", "when": {"check": "x"}, "acts": false, "to": "second", "label": "second any"}},
+        {"t": 100, "read": {"x": true}}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "any", "guard": "first any", "via": "dom", "at": 100},
+        {"type": "met", "from": "any", "guard": "second any", "via": "dom", "at": 100},
+        {"type": "met", "from": "a", "guard": "own", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "first", "any": true, "via": "dom", "guard": "first any", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "entered", "state": "first", "from": "a", "at": 100}
+      ]
+    },
+    {
+      "name": "an any detour runs in its own state and `back` returns to the state it interrupted",
+      "steps": [
+        {"t": 0, "add": {"from": "inbox", "when": {"check": "row"}, "acts": true, "to": "mail", "label": "row"}},
+        {"t": 0, "add": {"from": "any", "when": {"check": "login"}, "acts": true, "to": "signing in", "label": "login"}},
+        {"t": 0, "add": {"from": "signing in", "when": {"check": "home"}, "acts": false, "to": "back", "label": "home"}},
+        {"t": 100, "read": {"login": true}},
+        {"t": 200, "done": true},
+        {"t": 300, "read": {"home": true, "login": false}},
+        {"t": 400, "read": {"row": true}}
+      ],
+      "events": [
+        {"type": "entered", "state": "inbox", "from": null, "at": 0},
+        {"type": "met", "from": "any", "guard": "login", "via": "dom", "at": 100},
+        {"type": "fired", "from": "inbox", "to": "signing in", "any": true, "via": "dom", "guard": "login", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "run", "act": "login", "from": "inbox", "to": "signing in"},
+        {"type": "entered", "state": "signing in", "from": "inbox", "at": 200},
+        {"type": "met", "from": "signing in", "guard": "home", "via": "dom", "at": 300},
+        {"type": "fired", "from": "signing in", "to": "inbox", "any": false, "via": "dom", "guard": "home", "leadMs": 100, "actMs": 0, "at": 300},
+        {"type": "entered", "state": "inbox", "from": "signing in", "at": 300},
+        {"type": "met", "from": "inbox", "guard": "row", "via": "dom", "at": 400},
+        {"type": "fired", "from": "inbox", "to": "mail", "any": false, "via": "dom", "guard": "row", "leadMs": 100, "actMs": 0, "at": 400},
+        {"type": "run", "act": "row", "from": "inbox", "to": "mail"}
+      ]
+    },
+    {
+      "name": "an any! interrupt aborts the running action, drops the queued ones and ends at stopped",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": null, "acts": true, "to": "b", "label": ""}},
+        {"t": 0, "add": {"from": "any!", "when": {"sense": "stop", "via": "said", "stable": 2}, "acts": false, "to": "stopped", "label": "said stop"}},
+        {"t": 10, "action": {"enter": null}},
+        {"t": 100, "wave": {"stop": true}},
+        {"t": 180, "wave": {}},
+        {"t": 260, "wave": {"stop": true}},
+        {"t": 340, "wave": {"stop": true}},
+        {"t": 400, "done": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "", "via": "entry", "at": 0},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "entry", "guard": "", "leadMs": 0, "actMs": 0, "at": 0},
+        {"type": "run", "act": "", "from": "a", "to": "b"},
+        {"type": "met", "from": "any!", "guard": "said stop", "via": "said", "at": 340},
+        {"type": "abort"},
+        {"type": "fired", "from": "a", "to": "stopped", "any": true, "via": "said", "guard": "said stop", "leadMs": 340, "actMs": 0, "at": 340},
+        {"type": "ended", "end": "stopped", "state": "a", "at": 340}
+      ]
+    },
+    {
+      "name": "G1: a check that held before the action is not taken as the next state's guard until seen false",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": true, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "b", "when": {"check": "y"}, "acts": false, "to": "c", "label": "y"}},
+        {"t": 100, "read": {"x": true, "y": true}},
+        {"t": 200, "done": true},
+        {"t": 300, "read": {"y": true}},
+        {"t": 400, "read": {"y": false}},
+        {"t": 500, "read": {"y": true}}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "dom", "guard": "x", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "run", "act": "x", "from": "a", "to": "b"},
+        {"type": "entered", "state": "b", "from": "a", "at": 200},
+        {"type": "met", "from": "b", "guard": "y", "via": "dom", "at": 500},
+        {"type": "fired", "from": "b", "to": "c", "any": false, "via": "dom", "guard": "y", "leadMs": 300, "actMs": 0, "at": 500},
+        {"type": "entered", "state": "c", "from": "b", "at": 500}
+      ]
+    },
+    {
+      "name": "G1: a page change releases the held-back guard",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": true, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "b", "when": {"check": "y"}, "acts": false, "to": "c", "label": "y"}},
+        {"t": 100, "read": {"x": true, "y": true}},
+        {"t": 200, "done": true},
+        {"t": 300, "changed": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "dom", "guard": "x", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "run", "act": "x", "from": "a", "to": "b"},
+        {"type": "entered", "state": "b", "from": "a", "at": 200},
+        {"type": "met", "from": "b", "guard": "y", "via": "dom", "at": 300},
+        {"type": "fired", "from": "b", "to": "c", "any": false, "via": "dom", "guard": "y", "leadMs": 100, "actMs": 0, "at": 300},
+        {"type": "entered", "state": "c", "from": "b", "at": 300}
+      ]
+    },
+    {
+      "name": "after counts from entering the from-state",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "b", "when": {"after": 1.5}, "acts": false, "to": "c", "label": "after 1.5s"}},
+        {"t": 1000, "read": {"x": true}},
+        {"t": 2499, "step": true},
+        {"t": 2500, "step": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 1000},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "dom", "guard": "x", "leadMs": 1000, "actMs": 0, "at": 1000},
+        {"type": "entered", "state": "b", "from": "a", "at": 1000},
+        {"type": "met", "from": "b", "guard": "after 1.5s", "via": "after", "at": 2500},
+        {"type": "fired", "from": "b", "to": "c", "any": false, "via": "after", "guard": "after 1.5s", "leadMs": 1500, "actMs": 0, "at": 2500},
+        {"type": "entered", "state": "c", "from": "b", "at": 2500}
+      ]
+    },
+    {
+      "name": "a Sense guard needs its stable count of consecutive true waves; an unanswered wave resets it",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"sense": "open", "stable": 2}, "acts": false, "to": "b", "label": "open"}},
+        {"t": 80, "wave": {"open": true}},
+        {"t": 160, "wave": {}},
+        {"t": 240, "wave": {"open": true}},
+        {"t": 320, "wave": {"open": true}}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "open", "via": "sense", "at": 320},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "sense", "guard": "open", "leadMs": 320, "actMs": 0, "at": 320},
+        {"type": "entered", "state": "b", "from": "a", "at": 320}
+      ]
+    },
+    {
+      "name": "all, any and not combine guards with unknown as a third value",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"all": [{"check": "x"}, {"not": {"check": "y"}}]}, "acts": false, "to": "b", "label": "x and not y"}},
+        {"t": 0, "add": {"from": "b", "when": {"any": [{"check": "z"}, {"sense": "q", "stable": 1}]}, "acts": false, "to": "c", "label": "z or q"}},
+        {"t": 100, "read": {"x": true}},
+        {"t": 200, "read": {"y": true}},
+        {"t": 300, "read": {"y": false}},
+        {"t": 400, "wave": {"q": true}}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x and not y", "via": "dom", "at": 300},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "dom", "guard": "x and not y", "leadMs": 300, "actMs": 0, "at": 300},
+        {"type": "entered", "state": "b", "from": "a", "at": 300},
+        {"type": "met", "from": "b", "guard": "z or q", "via": "sense", "at": 400},
+        {"type": "fired", "from": "b", "to": "c", "any": false, "via": "sense", "guard": "z or q", "leadMs": 100, "actMs": 0, "at": 400},
+        {"type": "entered", "state": "c", "from": "b", "at": 400}
+      ]
+    },
+    {
+      "name": "a miss jumps forward to the furthest later state whose guard holds",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "b", "when": {"check": "y"}, "acts": false, "to": "c", "label": "y"}},
+        {"t": 0, "add": {"from": "c", "when": {"check": "z"}, "acts": true, "to": "d", "label": "z"}},
+        {"t": 100, "read": {"y": true, "z": true}},
+        {"t": 3999, "step": true},
+        {"t": 4000, "step": true},
+        {"t": 4100, "done": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "jump", "from": "a", "to": "c", "at": 4000},
+        {"type": "entered", "state": "c", "from": "a", "at": 4000},
+        {"type": "fired", "from": "c", "to": "d", "any": false, "via": "dom", "guard": "z", "leadMs": 0, "actMs": 0, "at": 4000},
+        {"type": "run", "act": "z", "from": "c", "to": "d"},
+        {"type": "entered", "state": "d", "from": "c", "at": 4100}
+      ]
+    },
+    {
+      "name": "a miss never jumps back, and with nothing holding it reports what was pending",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "b", "when": {"check": "y"}, "acts": false, "to": "c", "label": "y"}},
+        {"t": 0, "add": {"from": "b", "when": {"after": 10}, "acts": false, "to": "c", "label": "after 10s"}},
+        {"t": 100, "read": {"x": true}},
+        {"t": 1000, "touch": true},
+        {"t": 4999, "step": true},
+        {"t": 5000, "read": {"x": true}},
+        {"t": 8999, "step": true},
+        {"t": 9000, "step": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "dom", "guard": "x", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "entered", "state": "b", "from": "a", "at": 100},
+        {"type": "miss", "state": "b", "pending": ["y", "after 10s"], "sinceMs": 4000, "at": 5000},
+        {"type": "miss", "state": "b", "pending": ["y", "after 10s"], "sinceMs": 4000, "at": 9000}
+      ]
+    },
+    {
+      "name": "a detour holds the miss clock",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "any", "when": {"check": "login"}, "acts": false, "to": "signing in", "label": "login"}},
+        {"t": 100, "read": {"login": true}},
+        {"t": 9000, "step": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "any", "guard": "login", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "signing in", "any": true, "via": "dom", "guard": "login", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "entered", "state": "signing in", "from": "a", "at": 100}
+      ]
+    },
+    {
+      "name": "bare actions run in order; an entering action moves the machine; done then ends it",
+      "steps": [
+        {"t": 0, "action": {"enter": null}},
+        {"t": 0, "action": {"enter": "front page"}},
+        {"t": 100, "done": true},
+        {"t": 200, "done": true},
+        {"t": 300, "finish": true}
+      ],
+      "events": [
+        {"type": "run", "act": "action", "from": null, "to": null},
+        {"type": "run", "act": "action", "from": null, "to": "front page"},
+        {"type": "entered", "state": "front page", "from": null, "at": 200},
+        {"type": "ended", "end": "done", "state": "front page", "at": 300}
+      ]
+    },
+    {
+      "name": "transitions added and removed while the machine runs",
+      "steps": [
+        {"t": 0, "at": "a"},
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 100, "remove": "a"},
+        {"t": 200, "read": {"x": true}},
+        {"t": 300, "add": {"from": "a", "when": {"check": "y"}, "acts": false, "to": "c", "label": "y"}},
+        {"t": 400, "read": {"y": true}},
+        {"t": 500, "finish": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "y", "via": "dom", "at": 400},
+        {"type": "fired", "from": "a", "to": "c", "any": false, "via": "dom", "guard": "y", "leadMs": 100, "actMs": 0, "at": 400},
+        {"type": "entered", "state": "c", "from": "a", "at": 400},
+        {"type": "ended", "end": "done", "state": "c", "at": 500}
+      ]
+    },
+    {
+      "name": "clear drops the plan but keeps the any transitions",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": false, "to": "b", "label": "x"}},
+        {"t": 0, "add": {"from": "any!", "when": {"check": "stop"}, "acts": false, "to": "stopped", "label": "stop"}},
+        {"t": 100, "clear": true},
+        {"t": 200, "read": {"x": true}},
+        {"t": 300, "read": {"stop": true}}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "any!", "guard": "stop", "via": "dom", "at": 300},
+        {"type": "fired", "from": "a", "to": "stopped", "any": true, "via": "dom", "guard": "stop", "leadMs": 300, "actMs": 0, "at": 300},
+        {"type": "ended", "end": "stopped", "state": "a", "at": 300}
+      ]
+    },
+    {
+      "name": "a failed action ends the run failed",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": null, "acts": true, "to": "b", "label": ""}},
+        {"t": 100, "fail": "no element matches link \"Compose\""}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "", "via": "entry", "at": 0},
+        {"type": "fired", "from": "a", "to": "b", "any": false, "via": "entry", "guard": "", "leadMs": 0, "actMs": 0, "at": 0},
+        {"type": "run", "act": "", "from": "a", "to": "b"},
+        {"type": "ended", "end": "failed", "state": "a", "reason": "no element matches link \"Compose\"", "at": 100}
+      ]
+    },
+    {
+      "name": "a transition to done ends the run after its actions",
+      "steps": [
+        {"t": 0, "add": {"from": "a", "when": {"check": "x"}, "acts": true, "to": "done", "label": "x"}},
+        {"t": 100, "read": {"x": true}},
+        {"t": 300, "done": true}
+      ],
+      "events": [
+        {"type": "entered", "state": "a", "from": null, "at": 0},
+        {"type": "met", "from": "a", "guard": "x", "via": "dom", "at": 100},
+        {"type": "fired", "from": "a", "to": "done", "any": false, "via": "dom", "guard": "x", "leadMs": 100, "actMs": 0, "at": 100},
+        {"type": "run", "act": "x", "from": "a", "to": "done"},
+        {"type": "ended", "end": "done", "state": "a", "at": 300}
+      ]
+    }
+  ]
+}
