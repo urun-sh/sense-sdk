@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import operator
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -22,11 +23,13 @@ log = logging.getLogger("sense")
 
 __all__ = [
     "Context",
+    "Latch",
     "OutOfCreditsError",
     "Predicate",
     "ProtocolError",
     "Question",
     "QuestionKind",
+    "QuestionRevisions",
     "Result",
     "Score",
     "SessionEvent",
@@ -785,20 +788,164 @@ def session_event(raw: Mapping[str, Any]) -> SessionEvent:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Latch:
+    """A settled question-set change: ``rev`` is the revision that carried it,
+    ``ms`` the time from sending it to the first wave that answered it."""
+
+    rev: int
+    ms: float
+
+
+@dataclass
+class _Revision:
+    rev: int
+    questions: list[Question]
+    #: When it went out (monotonic ms); 0 for a revision never sent on a wire.
+    sent_at: float
+
+
+def _settle_quietly(fut: asyncio.Future) -> None:
+    # A caller may never await a latch (a machine arming a guard): retrieve
+    # the exception so a rejection never logs "exception was never retrieved".
+    if not fut.cancelled():
+        fut.exception()
+
+
+class QuestionRevisions:
+    """The question-set revisions a session has sent and not yet seen
+    answered, newest last (protocol §2.1). A wave decodes against the revision
+    it answers: the one the server tags (``rev``), else the newest whose
+    question names equal the wave's answer ids. Completeness (§6.2) holds per
+    revision: a wave that answers no pending revision completely is still a
+    protocol error."""
+
+    def __init__(self, questions: Iterable[Question] = ()) -> None:
+        self._revs = [_Revision(0, list(questions), 0.0)]
+        self._waiters: list[tuple[int, asyncio.Future[Latch]]] = []
+        self._answered_rev = -1
+
+    @property
+    def rev(self) -> int:
+        """The newest revision number."""
+        return self._revs[-1].rev
+
+    @property
+    def current(self) -> list[Question]:
+        """The newest revision's questions."""
+        return self._revs[-1].questions
+
+    @property
+    def answered(self) -> list[Question]:
+        """The questions of the revision the last decoded wave answered."""
+        return next((r.questions for r in self._revs if r.rev == self._answered_rev), [])
+
+    def commit(self, questions: Iterable[Question], now: float | None = None) -> int:
+        """A new revision went out: older ones stay decodable until a wave of this one arrives."""
+        rev = self.rev + 1
+        self._revs.append(_Revision(rev, list(questions), time.monotonic() * 1000 if now is None else now))
+        return rev
+
+    def reset(self, questions: Iterable[Question], now: float | None = None) -> int:
+        """A fresh wire got the whole set: nothing older can still arrive."""
+        rev = self.rev + 1
+        self._revs = [_Revision(rev, list(questions), time.monotonic() * 1000 if now is None else now)]
+        return rev
+
+    def latch(self, rev: int) -> asyncio.Future[Latch]:
+        """Resolves at the first wave of revision ``rev`` or later. Needs a running loop."""
+        fut: asyncio.Future[Latch] = asyncio.get_running_loop().create_future()
+        fut.add_done_callback(_settle_quietly)
+        if rev <= self._answered_rev:
+            fut.set_result(Latch(rev, 0.0))
+        else:
+            self._waiters.append((rev, fut))
+        return fut
+
+    def decode(self, payload: Mapping[str, Any], tag: int | None = None, now: float | None = None) -> Wave:
+        """Decode one assembled wave. ``tag`` is the server's ``rev``, when it
+        sent one; a tag that names no pending revision (a server that numbers
+        its own) falls back to matching the answer ids."""
+        raw = payload.get("results") or {}
+        tagged = [r for r in self._revs if r.rev == tag] if tag is not None else []
+        candidates = tagged or [
+            r
+            for r in reversed(self._revs)
+            if len(r.questions) == len(raw) and all(q.name in raw for q in r.questions)
+        ]
+        first_err: ProtocolError | None = None
+        for r in candidates:
+            try:
+                wave = Wave.decode(r.questions, payload)
+            except ProtocolError as exc:
+                first_err = first_err or exc
+                continue
+            self._answer(r, time.monotonic() * 1000 if now is None else now)
+            return wave
+        if first_err is not None:
+            raise first_err
+        # No revision has exactly these ids: report against the newest.
+        return Wave.decode(self.current, payload)
+
+    def _answer(self, r: _Revision, now: float) -> None:
+        self._answered_rev = max(self._answered_rev, r.rev)
+        # Everything older than the answered revision can no longer arrive.
+        self._revs = [x for x in self._revs if x.rev >= r.rev]
+        ms = max(0.0, now - r.sent_at) if r.sent_at > 0 else 0.0
+        keep = []
+        for rev, fut in self._waiters:
+            if rev > r.rev:
+                keep.append((rev, fut))
+            elif not fut.done():
+                fut.set_result(Latch(rev, ms))
+        self._waiters = keep
+
+    def refuse(self, rev: int, err: Exception) -> list[Question] | None:
+        """The server refused revision ``rev`` (``question_invalid``): it keeps
+        the previous one. Returns the questions now current, or None if ``rev``
+        is unknown."""
+        if not any(r.rev == rev for r in self._revs):
+            return None
+        self._revs = [r for r in self._revs if r.rev != rev]
+        self._reject(lambda r: r == rev, err)
+        return self.current if self._revs else None
+
+    def close(self, err: Exception) -> None:
+        """The session closed: pending latches fail."""
+        self._reject(lambda _r: True, err)
+
+    def _reject(self, which: Callable[[int], bool], err: Exception) -> None:
+        keep = []
+        for rev, fut in self._waiters:
+            if not which(rev):
+                keep.append((rev, fut))
+            elif not fut.done():
+                fut.set_exception(err)
+        self._waiters = keep
+
+
+def _rev_of(ev: Mapping[str, Any]) -> int | None:
+    rev = ev.get("rev")
+    return rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+
+
 class WaveAssembler:
     """Accumulates ``sense.decision`` lines into complete waves.
 
     A line for a qid already in the accumulator ends the previous wave; a
-    ``sense.wave`` boundary line flushes explicitly; turn end flushes.
-    Incomplete waves raise :class:`ProtocolError` (never silently defaulted).
+    ``sense.wave`` boundary line flushes explicitly; turn end flushes. Each
+    wave decodes against the question-set revision it answers
+    (:class:`QuestionRevisions`); an incomplete wave raises
+    :class:`ProtocolError` (never silently defaulted).
     """
 
-    def __init__(self, questions: Iterable[Question], wave_id_start: int = 0) -> None:
-        self.questions = list(questions)
-        self.qids = [q.name for q in self.questions]
+    def __init__(self, questions: Iterable[Question] | QuestionRevisions, wave_id_start: int = 0) -> None:
+        self.revisions = questions if isinstance(questions, QuestionRevisions) else QuestionRevisions(questions)
         self.next_wave_id = wave_id_start
         self.on_decision: Callable[[], None] | None = None
         self._acc: dict[str, dict[str, Any]] = {}
+        #: The ``rev`` tag of the wave being assembled, when the server sends one.
+        self._acc_rev: int | None = None
 
     def feed_line(self, line: str) -> Wave | None:
         """Feed one text-delta line; returns a completed wave or None."""
@@ -820,7 +967,7 @@ class WaveAssembler:
             boundary = ev.get("wave_id", ev.get("seq"))
             if isinstance(boundary, int):
                 self.next_wave_id = max(self.next_wave_id, boundary)
-            return self.flush()
+            return self.flush(_rev_of(ev))
         if name != "sense.decision":
             # Tolerate decision lines that omit the event name but carry the
             # answer shape (older lanes).
@@ -834,22 +981,21 @@ class WaveAssembler:
         if qid in self._acc:
             flushed = self.flush()  # repeat qid => previous wave ended
         self._acc[qid] = dict(ev)
+        if self._acc_rev is None:
+            self._acc_rev = _rev_of(ev)
         if self.on_decision is not None:
             self.on_decision()
         return flushed
 
-    def flush(self) -> Wave | None:
-        """Flush the accumulator as a wave; incomplete waves raise."""
+    def flush(self, boundary_rev: int | None = None) -> Wave | None:
+        """Flush the accumulator as a wave; ``boundary_rev`` is the revision its
+        ``sense.wave`` boundary carried. Incomplete waves raise."""
         acc = self._acc
+        tag = self._acc_rev if self._acc_rev is not None else boundary_rev
         self._acc = {}
+        self._acc_rev = None
         if not acc:
             return None
-        missing = [qid for qid in self.qids if qid not in acc]
-        if missing:
-            raise ProtocolError(
-                f"incomplete wave: missing answer(s) for {missing}"
-                f" (got {sorted(acc)}); null results are unacceptable"
-            )
         wave_id = self.next_wave_id
         self.next_wave_id += 1
         first = next(iter(acc.values()))
@@ -861,19 +1007,17 @@ class WaveAssembler:
         except (TypeError, ValueError, OverflowError):
             t_ms = 0
         results = {}
-        for q in self.questions:
-            ev = acc[q.name]
-            results[q.name] = {
-                "kind": q.kind.value,
+        for qid, ev in acc.items():
+            # Pass the raw values: from_wire maps absent/null probabilities to
+            # {} and rejects other non-objects ([] , "", 0), matching Wave.decode.
+            results[qid] = {
                 "choice": ev.get("choice"),
-                # Pass the raw value: from_wire maps absent/null to {} and
-                # rejects other non-objects ([] , "", 0), matching Wave.decode.
                 "probabilities": ev.get("probabilities"),
                 "confidence": ev.get("confidence"),
             }
             if ev.get("score") is not None:
-                results[q.name]["score"] = ev["score"]
-        return Wave.decode(self.questions, {"wave_id": wave_id, "t_ms": t_ms, "results": results})
+                results[qid]["score"] = ev["score"]
+        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag)
 
 
 # ---------------------------------------------------------------------------
