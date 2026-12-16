@@ -39,20 +39,20 @@ export class Sense {
   /** Register a binary question. The NAME is the first positional argument —
    * it is the answer key on every wave. Criteria (the {true, false}
    * description pair) is optional; the server defaults to true/false. */
-  noul(name: string, opts: { instructions: string; criteria?: NoulCriteria }): Question {
-    return this.register({ name, kind: "noul", instructions: opts.instructions, criteria: opts.criteria });
+  noul(name: string, opts: { instructions: string; criteria?: NoulCriteria; modality?: "video" }): Question {
+    return this.register({ name, kind: "noul", ...opts });
   }
 
   /** Register an n-way choice question. Criteria is the required
    * name -> description map (Jev-style; insertion order is the wire order). */
-  choice(name: string, opts: { instructions: string; criteria: ChoiceCriteria }): Question {
-    return this.register({ name, kind: "choice", instructions: opts.instructions, criteria: opts.criteria });
+  choice(name: string, opts: { instructions: string; criteria: ChoiceCriteria; modality?: "video" }): Question {
+    return this.register({ name, kind: "choice", ...opts });
   }
 
   /** Register an ordinal score question, 2..10 levels. Criteria is the
    * ordered array of level descriptions, low end first. */
-  score(name: string, opts: { instructions: string; criteria: ScoreCriteria }): Question {
-    return this.register({ name, kind: "score", instructions: opts.instructions, criteria: opts.criteria });
+  score(name: string, opts: { instructions: string; criteria: ScoreCriteria; modality?: "video" }): Question {
+    return this.register({ name, kind: "score", ...opts });
   }
 
   private register(init: QuestionInit): Question {

@@ -207,25 +207,26 @@ class Sense:
         return self._session
 
     def noul(
-        self, name: str, *, instructions: str, criteria: Any = None
+        self, name: str, *, instructions: str, criteria: Any = None, modality: str | None = None
     ) -> Question:
         """A binary question. ``criteria`` is optional: Jev's
-        ``{"true": desc, "false": desc}`` descriptions."""
+        ``{"true": desc, "false": desc}`` descriptions. ``modality="video"``
+        answers it on the per-frame visual waves (protocol §6.5)."""
         return self._s()._register(
-            Question(name=name, kind=QuestionKind.NOUL, instructions=instructions, criteria=criteria)
+            Question(name=name, kind=QuestionKind.NOUL, instructions=instructions, criteria=criteria, modality=modality)
         )
 
-    def choice(self, name: str, *, instructions: str, criteria: Any) -> Question:
+    def choice(self, name: str, *, instructions: str, criteria: Any, modality: str | None = None) -> Question:
         """An n-way choice: ``criteria`` is the name -> description map."""
         return self._s()._register(
-            Question(name=name, kind=QuestionKind.CHOICE, instructions=instructions, criteria=criteria)
+            Question(name=name, kind=QuestionKind.CHOICE, instructions=instructions, criteria=criteria, modality=modality)
         )
 
-    def score(self, name: str, *, instructions: str, criteria: Any) -> Question:
+    def score(self, name: str, *, instructions: str, criteria: Any, modality: str | None = None) -> Question:
         """An ordinal score: ``criteria`` is Jev's ordered array of level
         descriptions, low end first (2..10)."""
         return self._s()._register(
-            Question(name=name, kind=QuestionKind.SCORE, instructions=instructions, criteria=criteria)
+            Question(name=name, kind=QuestionKind.SCORE, instructions=instructions, criteria=criteria, modality=modality)
         )
 
     def when(

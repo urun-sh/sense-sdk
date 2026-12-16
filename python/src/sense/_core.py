@@ -44,6 +44,11 @@ class ProtocolError(Exception):
     events, null results. Never silently coerced to a default value."""
 
 
+class _NoResult(ProtocolError):
+    """A wave does not carry the question asked for: on a session with video
+    questions, a wave of the other set (protocol §6.5)."""
+
+
 class OutOfCreditsError(RuntimeError):
     """The organization is out of credits: terminal, never retried or
     reconnected (wire code ``insufficient_credits``; the DB vocabulary is
@@ -160,6 +165,9 @@ class Question:
     #: name -> description map; score: the ordered array of level
     #: descriptions (low end first) — Jev's shapes, nothing else.
     criteria: Any = None
+    #: ``"video"``: answered from the video stream alone, on a wave the server
+    #: runs for each new frame (protocol §6.5); None rides the audio waves.
+    modality: str | None = None
 
     def __post_init__(self) -> None:
         self.kind = QuestionKind(self.kind)
@@ -167,6 +175,8 @@ class Question:
             raise ValueError("question name must be a non-empty string")
         if not isinstance(self.instructions, str) or not self.instructions.strip():
             raise ValueError(f"question {self.name!r} needs non-empty instructions")
+        if self.modality not in (None, "video"):
+            raise ValueError(f"question {self.name!r} modality must be 'video' when given")
         self.criteria = self._validate_criteria()
 
     def _validate_criteria(self) -> Any:
@@ -281,10 +291,13 @@ class Question:
     # -- wire shape --------------------------------------------------------
     def to_envelope(self) -> dict[str, Any]:
         """The instructions-envelope entry for this question (protocol.md §2):
-        exactly Jev's keys — ``type``, ``instructions``, ``criteria``."""
+        exactly Jev's keys — ``type``, ``instructions``, ``criteria``,
+        ``modality`` (only when set)."""
         entry: dict[str, Any] = {"type": self.kind.value, "instructions": self.instructions}
         if self.kind is not QuestionKind.NOUL or self.criteria is not None:
             entry["criteria"] = self.criteria
+        if self.modality is not None:
+            entry["modality"] = self.modality
         return entry
 
 
@@ -574,7 +587,7 @@ class Wave:
         try:
             return self._results[qid]
         except KeyError:
-            raise ProtocolError(f"wave {self.wave_id}: no result for question {qid!r}") from None
+            raise _NoResult(f"wave {self.wave_id}: no result for question {qid!r}") from None
 
     @classmethod
     def decode(
@@ -825,13 +838,23 @@ def _settle_quietly(fut: asyncio.Future) -> None:
         fut.exception()
 
 
+def wave_sets(questions: list[Question], visual: bool) -> list[list[Question]]:
+    """The question sets one wave of a revision may answer (protocol §6.5): a
+    visual wave answers the ``modality="video"`` questions; an audio wave the
+    others, or every question on a server that does not split by modality."""
+    video = [q for q in questions if q.modality == "video"]
+    if visual:
+        return [video]
+    return [questions, [q for q in questions if q.modality != "video"]] if video else [questions]
+
+
 class QuestionRevisions:
     """The question-set revisions a session has sent and not yet seen
     answered, newest last (protocol §2.1). A wave decodes against the revision
-    it answers: the one the server tags (``rev``), else the newest whose
-    question names equal the wave's answer ids. Completeness (§6.2) holds per
-    revision: a wave that answers no pending revision completely is still a
-    protocol error."""
+    it answers: the one the server tags (``rev``), else the newest with a wave
+    set (:func:`wave_sets`) whose names equal the wave's answer ids.
+    Completeness (§6.2) holds per wave set: a wave that answers no pending
+    revision's set completely is still a protocol error."""
 
     def __init__(self, questions: Iterable[Question] = ()) -> None:
         self._revs = [_Revision(0, list(questions), 0.0)]
@@ -875,30 +898,35 @@ class QuestionRevisions:
             self._waiters.append((rev, fut))
         return fut
 
-    def decode(self, payload: Mapping[str, Any], tag: int | None = None, now: float | None = None) -> Wave:
-        """Decode one assembled wave. ``tag`` is the server's ``rev``, when it
-        sent one; a tag that names no pending revision (a server that numbers
-        its own) falls back to matching the answer ids."""
+    def decode(
+        self, payload: Mapping[str, Any], tag: int | None = None, now: float | None = None, visual: bool = False
+    ) -> Wave:
+        """Decode one assembled wave; ``visual`` for a per-frame visual wave
+        (§6.5). ``tag`` is the server's ``rev``, when it sent one; a tag that
+        names no pending revision (a server that numbers its own) falls back to
+        matching the answer ids."""
         raw = payload.get("results") or {}
+
+        def exact(qs: list[Question]) -> bool:
+            return len(qs) == len(raw) and all(q.name in raw for q in qs)
+
         tagged = [r for r in self._revs if r.rev == tag] if tag is not None else []
-        candidates = tagged or [
-            r
-            for r in reversed(self._revs)
-            if len(r.questions) == len(raw) and all(q.name in raw for q in r.questions)
-        ]
+        candidates = tagged or [r for r in reversed(self._revs) if any(map(exact, wave_sets(r.questions, visual)))]
         first_err: ProtocolError | None = None
         for r in candidates:
-            try:
-                wave = Wave.decode(r.questions, payload)
-            except ProtocolError as exc:
-                first_err = first_err or exc
-                continue
-            self._answer(r, time.monotonic() * 1000 if now is None else now)
-            return wave
+            sets = wave_sets(r.questions, visual)
+            for qs in sorted(sets, key=lambda s: not exact(s)):
+                try:
+                    wave = Wave.decode(qs, payload)
+                except ProtocolError as exc:
+                    first_err = first_err or exc
+                    continue
+                self._answer(r, time.monotonic() * 1000 if now is None else now)
+                return wave
         if first_err is not None:
             raise first_err
         # No revision has exactly these ids: report against the newest.
-        return Wave.decode(self.current, payload)
+        return Wave.decode(wave_sets(self.current, visual)[0], payload)
 
     def _answer(self, r: _Revision, now: float) -> None:
         self._answered_rev = max(self._answered_rev, r.rev)
@@ -946,19 +974,21 @@ class WaveAssembler:
     """Accumulates ``sense.decision`` lines into complete waves.
 
     A line for a qid already in the accumulator ends the previous wave; a
-    ``sense.wave`` boundary line flushes explicitly; turn end flushes. Each
-    wave decodes against the question-set revision it answers
-    (:class:`QuestionRevisions`); an incomplete wave raises
-    :class:`ProtocolError` (never silently defaulted).
+    ``sense.wave`` boundary line flushes explicitly; turn end flushes. Visual
+    wave lines (``"wave": "visual"``, protocol §6.5) assemble apart and flush
+    the moment they answer every video question. Each wave decodes against the
+    question-set revision it answers (:class:`QuestionRevisions`); an
+    incomplete wave raises :class:`ProtocolError` (never silently defaulted).
     """
 
     def __init__(self, questions: Iterable[Question] | QuestionRevisions, wave_id_start: int = 0) -> None:
         self.revisions = questions if isinstance(questions, QuestionRevisions) else QuestionRevisions(questions)
         self.next_wave_id = wave_id_start
         self.on_decision: Callable[[], None] | None = None
-        self._acc: dict[str, dict[str, Any]] = {}
-        #: The ``rev`` tag of the wave being assembled, when the server sends one.
-        self._acc_rev: int | None = None
+        #: The waves being assembled, keyed by ``visual``.
+        self._acc: dict[bool, dict[str, dict[str, Any]]] = {False: {}, True: {}}
+        #: The ``rev`` tag of each wave being assembled, when the server sends one.
+        self._acc_rev: dict[bool, int | None] = {False: None, True: None}
 
     def feed_line(self, line: str) -> Wave | None:
         """Feed one text-delta line; returns a completed wave or None."""
@@ -975,12 +1005,13 @@ class WaveAssembler:
 
     def feed_event(self, ev: Mapping[str, Any]) -> Wave | None:
         name = ev.get("event")
+        visual = ev.get("wave") == "visual"
         if name == "sense.wave":
             # Prefer the server's wave id when the boundary supplies one.
             boundary = ev.get("wave_id", ev.get("seq"))
             if isinstance(boundary, int):
                 self.next_wave_id = max(self.next_wave_id, boundary)
-            return self.flush(_rev_of(ev))
+            return self.flush(_rev_of(ev), visual)
         if name != "sense.decision":
             # Tolerate decision lines that omit the event name but carry the
             # answer shape (older lanes).
@@ -990,23 +1021,35 @@ class WaveAssembler:
         if not qid:
             return None
         qid = str(qid)
+        acc = self._acc[visual]
         flushed = None
-        if qid in self._acc:
-            flushed = self.flush()  # repeat qid => previous wave ended
-        self._acc[qid] = dict(ev)
-        if self._acc_rev is None:
-            self._acc_rev = _rev_of(ev)
+        if qid in acc:
+            flushed = self.flush(visual=visual)  # repeat qid => previous wave ended
+            acc = self._acc[visual]
+        acc[qid] = dict(ev)
+        if self._acc_rev[visual] is None:
+            self._acc_rev[visual] = _rev_of(ev)
         if self.on_decision is not None:
             self.on_decision()
+        if visual and flushed is None:
+            return self._flush_complete_visual()
         return flushed
 
-    def flush(self, boundary_rev: int | None = None) -> Wave | None:
-        """Flush the accumulator as a wave; ``boundary_rev`` is the revision its
-        ``sense.wave`` boundary carried. Incomplete waves raise."""
-        acc = self._acc
-        tag = self._acc_rev if self._acc_rev is not None else boundary_rev
-        self._acc = {}
-        self._acc_rev = None
+    def _flush_complete_visual(self) -> Wave | None:
+        """The next visual wave comes only with the next new frame: deliver this
+        one the moment it answers every video question."""
+        acc = self._acc[True]
+        video = wave_sets(self.revisions.current, True)[0]
+        return self.flush(visual=True) if len(video) == len(acc) and all(q.name in acc for q in video) else None
+
+    def flush(self, boundary_rev: int | None = None, visual: bool = False) -> Wave | None:
+        """Flush one accumulator as a wave (``visual``: the per-frame one);
+        ``boundary_rev`` is the revision its ``sense.wave`` boundary carried.
+        Incomplete waves raise."""
+        acc = self._acc[visual]
+        tag = self._acc_rev[visual] if self._acc_rev[visual] is not None else boundary_rev
+        self._acc[visual] = {}
+        self._acc_rev[visual] = None
         if not acc:
             return None
         wave_id = self.next_wave_id
@@ -1030,7 +1073,7 @@ class WaveAssembler:
             }
             if ev.get("score") is not None:
                 results[qid]["score"] = ev["score"]
-        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag)
+        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag, visual=visual)
 
 
 # ---------------------------------------------------------------------------
@@ -1113,6 +1156,10 @@ class Context:
                 continue
             try:
                 now = bool(entry["pred"](wave))
+            except _NoResult:
+                # The wave does not carry a question the predicate reads (a
+                # wave of the other set, §6.5): no answer here, keep the edge.
+                continue
             except Exception:
                 # An application predicate that raises (e.g. it reads an
                 # option the server omitted) must not end the session;
