@@ -160,6 +160,29 @@ def lane(ev):
 session.state  # "connecting" | "live" | "reconnecting" | "closed" | "failed"
 ```
 
+## State machines and plans
+A `Machine` moves an app between named states when a guard holds: a Sense question about the screen (`seen`), something the caller said (`heard`), an app check such as a DOM read (`check`), or a timeout (`after`). Transitions can run an action, `any` transitions apply in every state, and `any!` transitions cancel the running action. The machine adds the questions its guards need to the session and removes them when no transition uses them; a server that supports question deltas applies them without restarting the answer stream (see [the protocol](https://github.com/urun-sh/sense-sdk/blob/main/docs/protocol.md) §2.1).
+
+```python
+from sense import Machine, MachineOptions, check
+
+m = Machine(session, MachineOptions(initial="inbox"))
+draft_open = m.noul("draft_open", instructions="Is an email draft open on screen?")
+m.in_("inbox").when(draft_open).to("composing")
+m.in_("composing").when(check(lambda: page_says_sent()), notify_sent).to("done")
+outcome = await m.settled()  # outcome.end: done, stopped, missed, failed or escalated
+```
+
+The package also installs a `sense` command that runs a plan written as lines, one action or transition per line ([example](https://github.com/urun-sh/sense-sdk/blob/main/examples/plans/hn.txt)):
+
+```bash
+sense check plan.txt                     # parse, print each line in its canonical form
+sense run plan.txt --executor stdout     # dry run: walk the plan, act on nothing
+sense run plan.txt --url https://news.ycombinator.com/   # act in Chromium through Playwright
+```
+
+`sense run` reads stdin when no file is given, so a planner can stream lines into a running plan. Sense guards in plans (`"Is a draft open?"`) need `--sense` and `URUN_API_KEY`. Its events go to stdout as JSON lines; the exit code says how the run ended (0 done, 1 failed, 3 escalated, 4 missed, 5 stopped). The Playwright executor needs Playwright: `pip install 'urun-sense[browser]'`, then `playwright install chromium`.
+
 ## Next steps
 Beyond this example, the SDK also has decorator handlers — curried on the predicate, returning the function unchanged:
 
