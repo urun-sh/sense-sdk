@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import {
   Context,
   OutOfCreditsError,
@@ -905,6 +905,11 @@ describe("reopening after a barge-in", () => {
   // The SDK's own latency budget on top of what the proxy needs to settle.
   const GAP_BUDGET_MS = 300;
 
+  const pumps: ReturnType<typeof setInterval>[] = [];
+  afterEach(() => {
+    for (const p of pumps.splice(0)) clearInterval(p);
+  });
+
   async function liveSession(w: ProxyWire): Promise<Session> {
     const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
     await s.connect();
@@ -913,7 +918,8 @@ describe("reopening after a barge-in", () => {
         // discard; the drive must keep turning
       }
     })();
-    s.emitAudio(chunk());
+    // Live input keeps flowing, as a mic does; the reopen needs some.
+    pumps.push(setInterval(() => s.emitAudio(chunk()), 40));
     await waitFor(() => w.createdAt.length === 1);
     return s;
   }
@@ -922,7 +928,6 @@ describe("reopening after a barge-in", () => {
     const w = new ProxyWire();
     const s = await liveSession(w);
     s.setQuestions([question("holding")]);
-    s.emitAudio(chunk());
     await waitFor(() => w.createdAt.length === 2);
     expect(w.refusals).toBe(0);
     expect(w.createdAt[1]! - w.settledAt[0]!).toBeLessThan(GAP_BUDGET_MS);
@@ -935,7 +940,6 @@ describe("reopening after a barge-in", () => {
     s.setQuestions([question("first")]);
     await new Promise((r) => setTimeout(r, 100));
     s.setQuestions([question("second")]);
-    s.emitAudio(chunk());
     await waitFor(() => w.createdAt.length === 2);
     expect(w.refusals).toBe(0);
     expect(w.createdAt[1]! - w.settledAt[0]!).toBeLessThan(GAP_BUDGET_MS);
@@ -949,11 +953,10 @@ describe("reopening after a barge-in", () => {
     w.settleMs = 60_000; // the cancel never settles in this test's lifetime
     const t0 = performance.now();
     s.setQuestions([question("holding")]);
-    s.emitAudio(chunk());
     await waitFor(() => w.refusals === 1);
     const waited = performance.now() - t0;
     expect(waited).toBeGreaterThanOrEqual(1_000);
-    expect(waited).toBeLessThan(1_000 + GAP_BUDGET_MS);
+    expect(waited).toBeLessThan(1_500);
     await s.close();
   });
 

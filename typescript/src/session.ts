@@ -11,6 +11,8 @@ import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
 
 const MAX_FRAME_BYTES = 256_000;
 const TURN_TOKEN_BUDGET = 250_000;
+/** Error codes that need no handling: the SDK carries on (protocol §5.1, §7). */
+const BENIGN_ERROR_CODES = new Set<unknown>(["empty_buffer", "audio_input_transcript_unavailable"]);
 /** How long a reopen waits for a `response.cancel` to settle before trying anyway. */
 const CANCEL_SETTLE_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -946,7 +948,7 @@ export class Session {
     }
     this.stats.errors++;
     if (code === "insufficient_credits") return this.onInsufficientCredits(err);
-    if (code === "empty_buffer" || code === "audio_input_transcript_unavailable") return true; // benign (§5.1, §7)
+    if (BENIGN_ERROR_CODES.has(code)) return true;
     if (code === "buffer_full") {
       this.sendJson({ type: "input_audio_buffer.commit" });
       return true;
