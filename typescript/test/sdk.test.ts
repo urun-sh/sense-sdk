@@ -809,7 +809,7 @@ describe("turn boundary on cancel", () => {
     await s.close();
   });
 
-  test("a response_in_progress refusal keeps the turn open instead of hammering the lane", async () => {
+  test("a response_in_progress refusal holds the reopen until the response ends instead of hammering the lane", async () => {
     const w = new FakeWire();
     const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
     await s.connect();
@@ -825,15 +825,15 @@ describe("turn boundary on cancel", () => {
     w.sent.length = 0;
     s.emitAudio(toB64(new Uint8Array(960)));
     await waitFor(() => sentHas(w, "response.create"), 2_000);
-    // The server refuses the reopen: the response in flight is the live turn.
-    // The client must go quiet — no retry at wake cadence, no timed retry —
-    // until that response ends.
+    // The server refuses the reopen: a response is still in flight. The
+    // client must go quiet — no retry at wake cadence — until that response
+    // ends (or the 1 s bound passes; the waits here stay inside it).
     w.sent.length = 0;
     w.messageCb?.(JSON.stringify({ type: "error", error: { code: "response_in_progress" } }));
-    await new Promise((r) => setTimeout(r, 1_000));
+    await new Promise((r) => setTimeout(r, 400));
     expect(sentHas(w, "response.create")).toBe(false);
     s.emitAudio(toB64(new Uint8Array(960)));
-    await new Promise((r) => setTimeout(r, 1_000));
+    await new Promise((r) => setTimeout(r, 400));
     expect(sentHas(w, "response.create")).toBe(false);
     w.messageCb?.(JSON.stringify({ type: "response.done", response: { status: "completed" } }));
     await waitFor(() => sentHas(w, "response.create"), 2_000);
@@ -968,7 +968,7 @@ describe("reopening after a barge-in", () => {
     await s.close();
   });
 
-  test("a response_in_progress refusal with no cancel pending keeps the turn open and retries on the next response.done", async () => {
+  test("a response_in_progress refusal with no cancel pending holds the reopen and retries on the next response.done", async () => {
     const w = new ProxyWire();
     w.inFlight = true; // a response the SDK did not cancel is still running
     const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
@@ -980,10 +980,10 @@ describe("reopening after a barge-in", () => {
     })();
     s.emitAudio(chunk());
     await waitFor(() => w.refusals === 1);
-    // The live turn is the one in flight: no retry storm and no timed retry.
-    await new Promise((r) => setTimeout(r, 700));
+    // A response the SDK did not cancel is in flight: no retry storm while it runs.
+    await new Promise((r) => setTimeout(r, 400));
     s.emitAudio(chunk());
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 200));
     expect(w.refusals).toBe(1);
     w.inFlight = false;
     const t0 = performance.now();
