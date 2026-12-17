@@ -903,20 +903,20 @@ class ProxyWire {
   }
 }
 
-describe("reopening after a barge-in", () => {
-  const waitFor = async (check: () => boolean, ms = 6_000): Promise<void> => {
-    for (let i = 0; i < ms / 10 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
-    if (!check()) throw new Error("condition not met in time");
-  };
-  const chunk = () => toB64(new Uint8Array(960));
-  const question = (name: string) => new Question({ name, kind: "noul", instructions: `${name}?` });
-  // The SDK's own latency budget on top of what the proxy needs to settle.
-  const GAP_BUDGET_MS = 300;
+const waitFor = async (check: () => boolean, ms = 6_000): Promise<void> => {
+  for (let i = 0; i < ms / 10 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+  if (!check()) throw new Error("condition not met in time");
+};
+const chunk = () => toB64(new Uint8Array(960));
+// The SDK's own latency budget on top of what the proxy needs to settle.
+const GAP_BUDGET_MS = 300;
+const pumps: ReturnType<typeof setInterval>[] = [];
+afterEach(() => {
+  for (const p of pumps.splice(0)) clearInterval(p);
+});
 
-  const pumps: ReturnType<typeof setInterval>[] = [];
-  afterEach(() => {
-    for (const p of pumps.splice(0)) clearInterval(p);
-  });
+describe("reopening after a barge-in", () => {
+  const question = (name: string) => new Question({ name, kind: "noul", instructions: `${name}?` });
 
   async function liveSession(w: ProxyWire): Promise<Session> {
     const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
@@ -967,7 +967,9 @@ describe("reopening after a barge-in", () => {
     expect(waited).toBeLessThan(1_500);
     await s.close();
   });
+});
 
+describe("a response in flight that the SDK did not cancel", () => {
   test("a response_in_progress refusal with no cancel pending holds the reopen and retries on the next response.done", async () => {
     const w = new ProxyWire();
     w.inFlight = true; // a response the SDK did not cancel is still running
