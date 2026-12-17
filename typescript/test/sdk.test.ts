@@ -594,6 +594,7 @@ describe("wedge self-heal", () => {
     });
     await s.connect();
     s.emitText("the pushed state", "replace");
+    s.bargeIn(); // the wedge is a cancel the server never settles
     const refuse = { type: "error", error: { code: "response_in_progress" } };
     wires[0]!.emit(refuse);
     wires[0]!.emit(refuse);
@@ -808,7 +809,7 @@ describe("turn boundary on cancel", () => {
     await s.close();
   });
 
-  test("a response_in_progress refusal backs off instead of hammering the lane", async () => {
+  test("a response_in_progress refusal keeps the turn open instead of hammering the lane", async () => {
     const w = new FakeWire();
     const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
     await s.connect();
@@ -824,14 +825,18 @@ describe("turn boundary on cancel", () => {
     w.sent.length = 0;
     s.emitAudio(toB64(new Uint8Array(960)));
     await waitFor(() => sentHas(w, "response.create"), 2_000);
-    // The server refuses the reopen: the client must go quiet, not retry at
-    // wake cadence, until the backoff elapses.
+    // The server refuses the reopen: the response in flight is the live turn.
+    // The client must go quiet — no retry at wake cadence, no timed retry —
+    // until that response ends.
     w.sent.length = 0;
     w.messageCb?.(JSON.stringify({ type: "error", error: { code: "response_in_progress" } }));
     await new Promise((r) => setTimeout(r, 1_000));
     expect(sentHas(w, "response.create")).toBe(false);
     s.emitAudio(toB64(new Uint8Array(960)));
-    await waitFor(() => sentHas(w, "response.create"), 4_000);
+    await new Promise((r) => setTimeout(r, 1_000));
+    expect(sentHas(w, "response.create")).toBe(false);
+    w.messageCb?.(JSON.stringify({ type: "response.done", response: { status: "completed" } }));
+    await waitFor(() => sentHas(w, "response.create"), 2_000);
     await s.close();
   });
 });

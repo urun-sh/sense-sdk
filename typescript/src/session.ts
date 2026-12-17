@@ -11,6 +11,8 @@ import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
 
 const MAX_FRAME_BYTES = 256_000;
 const TURN_TOKEN_BUDGET = 250_000;
+/** How long a reopen waits for a `response.cancel` to settle before trying anyway. */
+const CANCEL_SETTLE_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
 const MAX_DIALS = 600;
 
@@ -228,8 +230,13 @@ export class Session {
   private answering = false;
   /** When a lane last ended with no answers since (ms epoch; 0 = none). */
   private laneEndedAt = 0;
-  /** Until when the run loop must not re-open a turn (response_in_progress backoff). */
-  private reopenNotBefore = 0;
+  /** `response.cancel`s sent and not yet settled. The server settles a cancel
+   * only once the in-flight turn unwinds (`response.cancelled` or any other
+   * terminal); a `response.create` before then is refused `response_in_progress`,
+   * so the reopen waits (bounded by `settleDeadline`). */
+  private cancelsPending = 0;
+  /** When the reopen stops waiting for an unsettled cancel (ms epoch). */
+  private settleDeadline = 0;
   /** Consecutive response_in_progress refusals with no wave in between —
    * ≥3 means the lane is wedged (a cancelled turn the server never settles),
    * not the ordinary cancel race. */
@@ -610,6 +617,10 @@ export class Session {
     this.touch();
     this.sendJson({ type: "response.cancel" });
     this.turnOpen = false;
+    if (this.wire) {
+      this.cancelsPending++;
+      this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
+    }
   }
 
   /** Connect with the §7 dial policy (503/429 → backoff and redial). @internal
@@ -695,9 +706,9 @@ export class Session {
     this.assembly.audio.rev = undefined;
     this.assembly.visual.rev = undefined;
     this.qrev.reset(this.registry);
-    // A fresh server session has no in-flight response: a backoff earned on
-    // the old wire must not delay the first turn on the new one.
-    this.reopenNotBefore = 0;
+    // A fresh server session has no in-flight response: a cancel left
+    // unsettled on the old wire must not delay the first turn on the new one.
+    this.cancelsPending = 0;
     // Wire-identity guards: RtcWire fires close from two sources (datachannel
     // and peer connection), so a late duplicate close from a replaced wire
     // must not be attributed to the live one.
@@ -916,6 +927,10 @@ export class Session {
     this.flushAccumulator();
     this.flushAccumulator(undefined, true);
     this.turnOpen = false;
+    // Every terminal ends the in-flight response, so any pending cancel is
+    // settled; wake the drive so the reopen does not wait for its next tick.
+    this.cancelsPending = 0;
+    this.wakeDrive();
   }
 
   /** Returns true when the error was handled locally and needs no listener dispatch. */
@@ -923,6 +938,12 @@ export class Session {
     const err = msg.error as Record<string, unknown> | undefined;
     const code = err?.code;
     if (code === "unknown_event" && this.onUnknownKeepalive(err)) return true;
+    if (code === "response_cancel_not_active") {
+      // Nothing to cancel, or the cancel is already pending: this one is settled.
+      this.cancelsPending = Math.max(0, this.cancelsPending - 1);
+      this.wakeDrive();
+      return true;
+    }
     this.stats.errors++;
     if (code === "insufficient_credits") return this.onInsufficientCredits(err);
     if (code === "empty_buffer" || code === "audio_input_transcript_unavailable") return true; // benign (§5.1, §7)
@@ -951,21 +972,26 @@ export class Session {
     console.error(`[sense] question revision ${rev} refused: ${message}`);
   }
 
-  /** A response is still running server-side (typically ours, racing its
-   * own cancellation). Do NOT retry immediately: a response.create storm
-   * into a cancelling lane keeps it wedged. Back off, let the in-flight
-   * response end (done/cancelled), then the run loop re-opens. */
+  /** The server refused a `response.create`: a response is still running.
+   * Never retry on a timer and never storm the lane.
+   * - No cancel pending: the running response is our own live turn, so keep
+   *   the turn open; the next terminal (`response.done`) reopens it.
+   * - A cancel is unsettled (its wait expired): wait another interval. */
   private onResponseInProgress(): boolean {
-    this.reopenNotBefore = Date.now() + 2_000;
+    if (this.cancelsPending === 0) {
+      this.turnOpen = true;
+      return true;
+    }
+    this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
     this.turnOpen = false;
     // A live cadence turn the server never settles bricks the lane: the
     // cancelled response never resolves (no done/cancelled event), every
     // reopened turn is refused with response_in_progress, and commits bind
     // nothing (empty_buffer). Prod evidence 2026-11-15: any barge-in
     // (question or state edits) left the session spinning on this pair
-    // forever. Three refusals in a row with no wave in between (~6 s of
-    // 2 s backoff) is the stuck signature, not the cancel race — drop the
-    // wire and let the §7 reconnect dial a FRESH server session.
+    // forever. Three refusals in a row with no wave in between is the stuck
+    // signature, not the cancel race — drop the wire and let the §7
+    // reconnect dial a FRESH server session.
     if (++this.wedgeRefusals >= 3) {
       this.wedgeRefusals = 0;
       console.error("[sense] response_in_progress refused 3x with no waves — redialing fresh");
@@ -1152,7 +1178,7 @@ export class Session {
       !this.turnOpen &&
       !this.isClosed &&
       this.inputSinceTurn > 0 &&
-      Date.now() >= this.reopenNotBefore
+      (this.cancelsPending === 0 || Date.now() >= this.settleDeadline)
     );
   }
 

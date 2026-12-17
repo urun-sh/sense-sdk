@@ -152,7 +152,7 @@ For an audio-driven turn, the sequence is:
 
 One `response.create` requests a continuing decision stream, not one wave. The server controls decision cadence; `hz` is a request, not a delivery-rate guarantee. Media inputs and wave consumption must both make progress.
 
-Both SDKs recognize `response.completed`, `response.done`, and `response.failed` as turn endings. TypeScript also recognizes `response.cancelled`. `response.cancel` requests that the active response stop, for example during barge-in. Do not assume an immediate cancellation acknowledgement; TypeScript backs off reopening for two seconds when it receives `response_in_progress`.
+Both SDKs recognize `response.completed`, `response.done`, and `response.failed` as turn endings. TypeScript also recognizes `response.cancelled`. `response.cancel` requests that the active response stop, for example during barge-in. The server settles a cancel only once the in-flight response unwinds, and refuses a `response.create` before then with `response_in_progress`. TypeScript therefore waits for the settlement (`response.cancelled`, or any other turn ending) before reopening a turn, for at most one second, and treats `response_cancel_not_active` as already settled. A `response_in_progress` refusal with no cancel pending leaves the turn open: the response in flight is the live turn, and the next turn ending reopens it. A refusal while a cancel is still unsettled after the wait is retried one second later; three in a row with no wave redial the session.
 
 Text-only and video-only turns do not need an audio commit. An empty audio commit can be rejected with `empty_buffer`; it is not a substitute for supplying the first audio chunk.
 
