@@ -239,9 +239,6 @@ export class Session {
   private cancelsPending = 0;
   /** When the reopen stops waiting for an unsettled cancel (ms epoch). */
   private settleDeadline = 0;
-  /** A `response.create` was refused: a response is still running, so the
-   * reopen holds for its terminal (bounded by `settleDeadline`), cancel or not. */
-  private awaitingTerminal = false;
   /** Consecutive response_in_progress refusals with no wave in between —
    * ≥3 means the lane is wedged (a cancelled turn the server never settles),
    * not the ordinary cancel race. */
@@ -714,7 +711,6 @@ export class Session {
     // A fresh server session has no in-flight response: a cancel left
     // unsettled on the old wire must not delay the first turn on the new one.
     this.cancelsPending = 0;
-    this.awaitingTerminal = false;
     // Wire-identity guards: RtcWire fires close from two sources (datachannel
     // and peer connection), so a late duplicate close from a replaced wire
     // must not be attributed to the live one.
@@ -933,11 +929,9 @@ export class Session {
     this.flushAccumulator();
     this.flushAccumulator(undefined, true);
     this.turnOpen = false;
-    // Every terminal ends the in-flight response, so any pending cancel or
-    // refusal is settled; wake the drive so the reopen does not wait for its
-    // next tick.
+    // Every terminal ends the in-flight response, so any pending cancel is
+    // settled; wake the drive so the reopen does not wait for its next tick.
     this.cancelsPending = 0;
-    this.awaitingTerminal = false;
     this.wakeDrive();
   }
 
@@ -980,12 +974,16 @@ export class Session {
     console.error(`[sense] question revision ${rev} refused: ${message}`);
   }
 
-  /** The server refused a `response.create`: a response is still running
-   * (ours racing its cancel, or one whose terminal is lost). Never storm the
-   * lane: hold the reopen until a terminal arrives or `CANCEL_SETTLE_MS`
-   * passes, then try once more. Each refusal counts toward the wedge redial. */
+  /** The server refused a `response.create`: a response is still running.
+   * Never retry on a timer and never storm the lane.
+   * - No cancel pending: the running response is our own live turn, so keep
+   *   the turn open; the next terminal (`response.done`) reopens it.
+   * - A cancel is unsettled (its wait expired): wait another interval. */
   private onResponseInProgress(): boolean {
-    this.awaitingTerminal = true;
+    if (this.cancelsPending === 0) {
+      this.turnOpen = true;
+      return true;
+    }
     this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
     this.turnOpen = false;
     // A live cadence turn the server never settles bricks the lane: the
@@ -995,10 +993,7 @@ export class Session {
     // (question or state edits) left the session spinning on this pair
     // forever. Three refusals in a row with no wave in between is the stuck
     // signature, not the cancel race — drop the wire and let the §7
-    // reconnect dial a FRESH server session. The same holds with no cancel
-    // pending: a terminal that never comes (or one that a cancel_not_active
-    // or a stale terminal already accounted for) must not close the turn
-    // forever.
+    // reconnect dial a FRESH server session.
     if (++this.wedgeRefusals >= 3) {
       this.wedgeRefusals = 0;
       console.error("[sense] response_in_progress refused 3x with no waves — redialing fresh");
@@ -1176,11 +1171,6 @@ export class Session {
 
   // ---- public streaming surface -------------------------------------------
 
-  /** The reopen holds while a cancel or a refusal waits on its terminal, for at most `CANCEL_SETTLE_MS`. */
-  private holdingForTerminal(): boolean {
-    return (this.cancelsPending > 0 || this.awaitingTerminal) && Date.now() < this.settleDeadline;
-  }
-
   /** The run loop's turn-open gate (§4: first input opens; backoff holds). */
   private shouldOpenTurn(): boolean {
     // No wire (e.g. a session_gone redial in flight): opening now would drop
@@ -1190,7 +1180,7 @@ export class Session {
       !this.turnOpen &&
       !this.isClosed &&
       this.inputSinceTurn > 0 &&
-      !this.holdingForTerminal()
+      (this.cancelsPending === 0 || Date.now() >= this.settleDeadline)
     );
   }
 
