@@ -11,6 +11,10 @@ import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
 
 const MAX_FRAME_BYTES = 256_000;
 const TURN_TOKEN_BUDGET = 250_000;
+/** Error codes that need no handling: the SDK carries on (protocol §5.1, §7). */
+const BENIGN_ERROR_CODES = new Set<unknown>(["empty_buffer", "audio_input_transcript_unavailable"]);
+/** How long a reopen waits for a `response.cancel` to settle before trying anyway. */
+const CANCEL_SETTLE_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
 const MAX_DIALS = 600;
 
@@ -228,8 +232,16 @@ export class Session {
   private answering = false;
   /** When a lane last ended with no answers since (ms epoch; 0 = none). */
   private laneEndedAt = 0;
-  /** Until when the run loop must not re-open a turn (response_in_progress backoff). */
-  private reopenNotBefore = 0;
+  /** `response.cancel`s sent and not yet settled. The server settles a cancel
+   * only once the in-flight turn unwinds (`response.cancelled` or any other
+   * terminal); a `response.create` before then is refused `response_in_progress`,
+   * so the reopen waits (bounded by `settleDeadline`). */
+  private cancelsPending = 0;
+  /** When the reopen stops waiting for an unsettled cancel (ms epoch). */
+  private settleDeadline = 0;
+  /** A `response.create` was refused: a response is still running, so the
+   * reopen holds for its terminal (bounded by `settleDeadline`), cancel or not. */
+  private awaitingTerminal = false;
   /** Consecutive response_in_progress refusals with no wave in between —
    * ≥3 means the lane is wedged (a cancelled turn the server never settles),
    * not the ordinary cancel race. */
@@ -610,6 +622,10 @@ export class Session {
     this.touch();
     this.sendJson({ type: "response.cancel" });
     this.turnOpen = false;
+    if (this.wire) {
+      this.cancelsPending++;
+      this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
+    }
   }
 
   /** Connect with the §7 dial policy (503/429 → backoff and redial). @internal
@@ -695,9 +711,10 @@ export class Session {
     this.assembly.audio.rev = undefined;
     this.assembly.visual.rev = undefined;
     this.qrev.reset(this.registry);
-    // A fresh server session has no in-flight response: a backoff earned on
-    // the old wire must not delay the first turn on the new one.
-    this.reopenNotBefore = 0;
+    // A fresh server session has no in-flight response: a cancel left
+    // unsettled on the old wire must not delay the first turn on the new one.
+    this.cancelsPending = 0;
+    this.awaitingTerminal = false;
     // Wire-identity guards: RtcWire fires close from two sources (datachannel
     // and peer connection), so a late duplicate close from a replaced wire
     // must not be attributed to the live one.
@@ -916,6 +933,12 @@ export class Session {
     this.flushAccumulator();
     this.flushAccumulator(undefined, true);
     this.turnOpen = false;
+    // Every terminal ends the in-flight response, so any pending cancel or
+    // refusal is settled; wake the drive so the reopen does not wait for its
+    // next tick.
+    this.cancelsPending = 0;
+    this.awaitingTerminal = false;
+    this.wakeDrive();
   }
 
   /** Returns true when the error was handled locally and needs no listener dispatch. */
@@ -923,9 +946,15 @@ export class Session {
     const err = msg.error as Record<string, unknown> | undefined;
     const code = err?.code;
     if (code === "unknown_event" && this.onUnknownKeepalive(err)) return true;
+    if (code === "response_cancel_not_active") {
+      // Nothing to cancel, or the cancel is already pending: this one is settled.
+      this.cancelsPending = Math.max(0, this.cancelsPending - 1);
+      this.wakeDrive();
+      return true;
+    }
     this.stats.errors++;
     if (code === "insufficient_credits") return this.onInsufficientCredits(err);
-    if (code === "empty_buffer" || code === "audio_input_transcript_unavailable") return true; // benign (§5.1, §7)
+    if (BENIGN_ERROR_CODES.has(code)) return true;
     if (code === "buffer_full") {
       this.sendJson({ type: "input_audio_buffer.commit" });
       return true;
@@ -951,21 +980,25 @@ export class Session {
     console.error(`[sense] question revision ${rev} refused: ${message}`);
   }
 
-  /** A response is still running server-side (typically ours, racing its
-   * own cancellation). Do NOT retry immediately: a response.create storm
-   * into a cancelling lane keeps it wedged. Back off, let the in-flight
-   * response end (done/cancelled), then the run loop re-opens. */
+  /** The server refused a `response.create`: a response is still running
+   * (ours racing its cancel, or one whose terminal is lost). Never storm the
+   * lane: hold the reopen until a terminal arrives or `CANCEL_SETTLE_MS`
+   * passes, then try once more. Each refusal counts toward the wedge redial. */
   private onResponseInProgress(): boolean {
-    this.reopenNotBefore = Date.now() + 2_000;
+    this.awaitingTerminal = true;
+    this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
     this.turnOpen = false;
     // A live cadence turn the server never settles bricks the lane: the
     // cancelled response never resolves (no done/cancelled event), every
     // reopened turn is refused with response_in_progress, and commits bind
     // nothing (empty_buffer). Prod evidence 2026-11-15: any barge-in
     // (question or state edits) left the session spinning on this pair
-    // forever. Three refusals in a row with no wave in between (~6 s of
-    // 2 s backoff) is the stuck signature, not the cancel race — drop the
-    // wire and let the §7 reconnect dial a FRESH server session.
+    // forever. Three refusals in a row with no wave in between is the stuck
+    // signature, not the cancel race — drop the wire and let the §7
+    // reconnect dial a FRESH server session. The same holds with no cancel
+    // pending: a terminal that never comes (or one that a cancel_not_active
+    // or a stale terminal already accounted for) must not close the turn
+    // forever.
     if (++this.wedgeRefusals >= 3) {
       this.wedgeRefusals = 0;
       console.error("[sense] response_in_progress refused 3x with no waves — redialing fresh");
@@ -1143,6 +1176,11 @@ export class Session {
 
   // ---- public streaming surface -------------------------------------------
 
+  /** The reopen holds while a cancel or a refusal waits on its terminal, for at most `CANCEL_SETTLE_MS`. */
+  private holdingForTerminal(): boolean {
+    return (this.cancelsPending > 0 || this.awaitingTerminal) && Date.now() < this.settleDeadline;
+  }
+
   /** The run loop's turn-open gate (§4: first input opens; backoff holds). */
   private shouldOpenTurn(): boolean {
     // No wire (e.g. a session_gone redial in flight): opening now would drop
@@ -1152,7 +1190,7 @@ export class Session {
       !this.turnOpen &&
       !this.isClosed &&
       this.inputSinceTurn > 0 &&
-      Date.now() >= this.reopenNotBefore
+      !this.holdingForTerminal()
     );
   }
 
