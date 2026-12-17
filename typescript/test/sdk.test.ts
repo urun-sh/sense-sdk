@@ -860,8 +860,16 @@ class ProxyWire {
   onMessage(cb: (raw: string) => void): void {
     this.messageCb = cb;
   }
-  onClose(_cb: (code?: number) => void): void {}
-  async close(): Promise<void> {}
+  closed = false;
+  private closeCbs: ((code?: number) => void)[] = [];
+  onClose(cb: (code?: number) => void): void {
+    this.closeCbs.push(cb);
+  }
+  /** A real wire reports its own close() through onClose. */
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const cb of this.closeCbs) cb(0);
+  }
   emit(event: unknown): void {
     this.messageCb?.(JSON.stringify(event));
   }
@@ -982,6 +990,35 @@ describe("reopening after a barge-in", () => {
     w.emit({ type: "response.done", response: { status: "completed" } });
     await waitFor(() => w.createdAt.length === 1);
     expect(w.createdAt[0]! - t0).toBeLessThan(GAP_BUDGET_MS);
+    await s.close();
+  });
+
+  test("a response in flight that never ends, with no cancel pending, is retried and then redialed within the bound", async () => {
+    const wires: ProxyWire[] = [];
+    const s = new Session({
+      apiKey: "k",
+      questions: QUESTIONS,
+      wireFactory: () => {
+        const w = new ProxyWire();
+        w.inFlight = wires.length === 0; // a response nobody will ever terminate
+        wires.push(w);
+        return Promise.resolve(w as never);
+      },
+    });
+    await s.connect();
+    void (async () => {
+      for await (const _ of s.run()) {
+        // discard
+      }
+    })();
+    pumps.push(setInterval(() => s.emitAudio(chunk()), 40));
+    const t0 = performance.now();
+    await waitFor(() => wires.length === 2);
+    // Three refusals, one bounded wait each: ~3 s, not "never".
+    expect(performance.now() - t0).toBeLessThan(4_000);
+    expect(wires[0]!.refusals).toBe(3);
+    expect(wires[0]!.closed).toBe(true);
+    await waitFor(() => wires[1]!.createdAt.length === 1);
     await s.close();
   });
 });
