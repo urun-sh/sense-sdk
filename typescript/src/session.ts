@@ -227,6 +227,9 @@ export class Session {
   private removeTimer: ReturnType<typeof setTimeout> | null = null;
   /** The server applies `session.questions.update` without a cancel. */
   private deltaCapable = false;
+  /** The server's running turn reads a typed user line (its session info
+   * lists `"text"` in `input_modalities`, protocol §5.3). */
+  private liveText = false;
   private eventListeners: ((ev: SessionEvent) => void)[] = [];
   /** The current lane has delivered a wave. */
   private answering = false;
@@ -565,6 +568,23 @@ export class Session {
     else this.transcript += (this.transcript ? "\n" : "") + text;
   }
 
+  /** Typed text for the RUNNING turn, sent now (protocol §5.3). A server whose
+   * session info lists `"text"` in `input_modalities` reads a user
+   * `input_text` item in the turn it is running and keeps it for later turns,
+   * so there is no barge-in and no reopen. Returns false, sending nothing,
+   * when the server has not said so (or the session is not connected): the
+   * caller then queues the text with `emitText` and changes the turn. */
+  appendText(text: string): boolean {
+    if (!this.liveText || this.wire === null || !text) return false;
+    this.touch();
+    this.inputSinceTurn++;
+    this.sendJson({
+      type: "conversation.item.create",
+      item: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+    return true;
+  }
+
   // ---- wire ---------------------------------------------------------------
 
   private sendJson(obj: unknown): void {
@@ -708,6 +728,7 @@ export class Session {
     // A fresh server session: it advertises deltas anew, gets the whole set,
     // and no wave of an older revision can still arrive.
     this.deltaCapable = false;
+    this.liveText = false;
     this.assembly.audio.rev = undefined;
     this.assembly.visual.rev = undefined;
     this.qrev.reset(this.registry);
@@ -905,11 +926,14 @@ export class Session {
     return false;
   }
 
-  /** A server that applies question deltas says so in its session info (protocol §2.1). */
+  /** A server that applies question deltas, or whose running turn reads typed
+   * text, says so in its session info (protocol §2.1, §5.3). */
   private readCapabilities(msg: Record<string, unknown>): void {
     const session = msg.session;
     const caps = session && typeof session === "object" && "capabilities" in session ? session.capabilities : msg.capabilities;
     if (Array.isArray(caps)) this.deltaCapable = caps.includes(DELTA_CAPABILITY);
+    const inputs = session && typeof session === "object" ? (session as Record<string, unknown>).input_modalities : undefined;
+    if (Array.isArray(inputs)) this.liveText = inputs.includes("text");
   }
 
   /** Wave-assembly debugging, same opt-in as the wire frame log. */
