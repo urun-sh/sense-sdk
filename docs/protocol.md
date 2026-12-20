@@ -152,7 +152,7 @@ For an audio-driven turn, the sequence is:
 
 One `response.create` requests a continuing decision stream, not one wave. The server controls decision cadence; `hz` is a request, not a delivery-rate guarantee. Media inputs and wave consumption must both make progress.
 
-Both SDKs recognize `response.completed`, `response.done`, and `response.failed` as turn endings. TypeScript also recognizes `response.cancelled`. `response.cancel` requests that the active response stop, for example during barge-in. Do not assume an immediate cancellation acknowledgement; TypeScript backs off reopening for two seconds when it receives `response_in_progress`.
+Both SDKs recognize `response.completed`, `response.done`, and `response.failed` as turn endings. TypeScript also recognizes `response.cancelled`. `response.cancel` requests that the active response stop, for example during barge-in. The server settles a cancel only once the in-flight response unwinds, and refuses a `response.create` before then with `response_in_progress`. TypeScript therefore waits for the settlement (`response.cancelled`, or any other turn ending) before reopening a turn, for at most one second, and treats `response_cancel_not_active` as already settled. After a `response_in_progress` refusal, with or without a cancel pending, TypeScript holds the reopen until the next turn ending, for at most one second, then tries again; three refusals in a row with no wave drop the connection and redial. Python redials on the first `response_in_progress` instead (the `_LaneDead` path in `_session.py`): it keeps its turn open until a turn ending after a cancel, so a refusal means the lane is stuck.
 
 Text-only and video-only turns do not need an audio commit. An empty audio commit can be rejected with `empty_buffer`; it is not a substitute for supplying the first audio chunk.
 
@@ -230,6 +230,8 @@ SDK text modes are client-side conventions:
 - `event` supplies one-shot text without adding it to that retained transcript.
 
 TypeScript sends the retained transcript and queued one-shot text when opening a turn. Python queues text items for its outbound sender and also sends its retained transcript when connecting. These modes do not guarantee deletion of conversation items already sent to the server. Text input can drive a turn without audio.
+
+A server whose running turn reads typed text lists `"text"` in `input_modalities` in its `session.created` / `session.updated` session object. It takes a user `input_text` item sent mid-turn into the turn it is running, from its next waves on, and keeps the item for later turns, so the client needs no `response.cancel` and no new `response.create` to have it read. TypeScript's `session.appendText(text)` sends such an item at once and returns `true` only when the current connection's server lists `"text"`; otherwise it sends nothing and returns `false`, and the caller queues the text (`event` mode) for the next turn. A server that does not list `"text"` reads text items only when a turn opens.
 
 ## 6. Waves
 

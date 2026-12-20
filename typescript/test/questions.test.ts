@@ -243,3 +243,31 @@ describe("session params (protocol §2)", () => {
     expect(new Sense({ apiKey: "k", params: { visual_frames: 1 } }).session().params).toEqual({ visual_frames: 1 });
   });
 });
+
+describe("typed text for the running turn (protocol §5.3)", () => {
+  const typed = (text: string) => ({
+    type: "conversation.item.create",
+    item: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+  });
+
+  test("a server that reads typed text mid-turn gets it at once, with no barge-in and no reopen", async () => {
+    const { s, w } = await open(["a"]);
+    w.emit({ type: "session.created", session: { input_modalities: ["audio", "image", "text"] } });
+    w.sent = [];
+    expect(s.appendText("open the terminal")).toBe(true);
+    expect(w.sent).toEqual([typed("open the terminal")]);
+    expect(s.appendText("")).toBe(false);
+    expect(w.sent).toHaveLength(1);
+    await s.close();
+  });
+
+  test("a server that does not say so gets nothing: the caller takes the reopen path", async () => {
+    const { s, w } = await open(["a"]);
+    expect(s.appendText("open the terminal")).toBe(false);
+    w.emit({ type: "session.created", session: { input_modalities: ["audio", "text"] } });
+    w.emit({ type: "session.updated", session: { input_modalities: ["audio"] } });
+    expect(s.appendText("open the terminal")).toBe(false);
+    expect(w.sent).toEqual([]);
+    await s.close();
+  });
+});
