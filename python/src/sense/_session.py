@@ -225,7 +225,7 @@ class Session:
     #: and just realizes fewer waves. 12.5 is the default AND the ceiling.
     MAX_HZ = 12.5
 
-    def __init__(  # noqa: PLR0913 - public options; allow_insecure is a keyword-only opt-in
+    def __init__(  # noqa: PLR0913, PLR0915 - public options and initialization state
         self,
         api_key: str | None = None,
         base_url: str | None = None,
