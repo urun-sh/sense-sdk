@@ -201,7 +201,8 @@ class _TextInput:
             pass  # not folded into the rolling transcript; sent as one item
         else:
             raise ValueError(f"unknown text mode {mode!r}; expected append|replace|event")
-        self._s._enqueue_text(text)
+        if not self._s._append_text(text):
+            self._s._enqueue_text(text)
 
 
 class AttachHandle:
@@ -224,7 +225,7 @@ class Session:
     #: and just realizes fewer waves. 12.5 is the default AND the ceiling.
     MAX_HZ = 12.5
 
-    def __init__(  # noqa: PLR0913 - public options; allow_insecure is a keyword-only opt-in
+    def __init__(  # noqa: PLR0913, PLR0915 - public options and initialization state
         self,
         api_key: str | None = None,
         base_url: str | None = None,
@@ -271,6 +272,8 @@ class Session:
         self._remove_timer: asyncio.TimerHandle | None = None
         #: The server applies ``session.questions.update`` without a cancel.
         self._delta_capable = False
+        #: The running turn accepts typed ``input_text`` items without a reopen.
+        self._live_text = False
         self._closed = False
         self.stats = SessionStats()
         self._ctx = Context(session=self)
@@ -605,6 +608,15 @@ class Session:
         self._last_activity = time.monotonic()
         self._text_out.append(text)
         self._wake_up()
+
+    def _append_text(self, text: str) -> bool:
+        """Send typed text into the running turn when the server supports it."""
+        wire, loop = self._wire, self._loop
+        if not self._live_text or not self._turn_open or wire is None or wire.closed or loop is None:
+            return False
+        self._last_activity = time.monotonic()
+        loop.create_task(self._send(wire, self._text_item(text)))
+        return True
 
     def _wake_up(self) -> None:
         wake, loop = self._wake, self._loop
@@ -1179,6 +1191,7 @@ class Session:
             # A fresh server session: it advertises deltas anew, gets the whole
             # set as a new revision, and no wave of an older one can still arrive.
             self._delta_capable = False
+            self._live_text = False
             self._qrev.reset(self.questions)
             await self._hello(wire)
             asm = WaveAssembler(self._qrev)
@@ -1304,11 +1317,14 @@ class Session:
         # everything else (response.created, ...) is ignored
 
     def _read_capabilities(self, data: dict) -> None:
-        """A server that applies question deltas says so in its session info (protocol §2.1)."""
+        """Read server capabilities for question deltas and live typed text."""
         session = data.get("session")
         caps = session.get("capabilities") if isinstance(session, dict) and "capabilities" in session else data.get("capabilities")
         if isinstance(caps, list):
             self._delta_capable = DELTA_CAPABILITY in caps
+        inputs = session.get("input_modalities") if isinstance(session, dict) else None
+        if isinstance(inputs, list):
+            self._live_text = "text" in inputs
 
     def _on_question_invalid(self, data: dict) -> bool:
         """The server refused a question revision: it keeps the previous one,
