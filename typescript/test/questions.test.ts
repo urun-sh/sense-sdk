@@ -149,6 +149,7 @@ describe("question revisions", () => {
     await s.close();
   });
 
+});
 test("decodes a member text head and text revision", () => {
   const q = new Question({ name: "text", kind: "text", instructions: "Return text" });
   const w = Wave.decode([q], {
@@ -158,7 +159,6 @@ test("decodes a member text head and text revision", () => {
   });
   expect(w.result("text").text).toBe("hello");
   expect(w.result("text").textRev).toBe(3);
-});
 });
 
 describe("video questions (modality video, protocol §6.5)", () => {

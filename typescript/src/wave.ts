@@ -197,7 +197,7 @@ function prob(v: unknown, what: string): number {
 }
 
 function decodeAnswerEnvelope(q: Question, ans: unknown): {
-  a: { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown };
+  a: { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown; text?: unknown; text_rev?: unknown };
   probs: Record<string, number>;
   confidence: number;
 } {
