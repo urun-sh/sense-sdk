@@ -1,0 +1,72 @@
+# Pipeline manifest (schema v1): bot-editable. The frozen workflows in
+# .github/workflows only read it. Design: factory docs/delivery/DELIVERY-FLOW.md.
+# Retired: ci.yml (lanes below) and release.yml (the v* tag entry: the gates
+# moved to ci/release-gate.sh, the PyPI + npm upload to the frozen tag.yml).
+version: 1
+
+checks:
+  lanes:
+    # The core SDK supports 3.10; the terminal demo uses Task.uncancel (3.11+).
+    - name: python (3.10)
+      setup: [uv]
+      env: {UV_PYTHON: "3.10"}
+      run: |
+        uvx ruff@0.16.7 check .
+        uv run --locked --project python pytest python/tests conformance/python_runner.py --ignore=python/tests/test_cheese_demo.py -q
+    - name: python (3.11)
+      setup: [uv]
+      env: {UV_PYTHON: "3.11"}
+      run: &py |
+        uvx ruff@0.16.7 check .
+        uv run --locked --project python pytest python/tests conformance/python_runner.py -q
+    - name: python (3.12)
+      setup: [uv]
+      env: {UV_PYTHON: "3.12"}
+      run: *py
+    - name: typescript
+      setup: [node]
+      run: |
+        . ci/bun.sh
+        bun install --cwd typescript --frozen-lockfile
+        cd typescript
+        npm run build
+        bunx oxlint@1.91.0
+        bunx tsc --noEmit && bun test && bun test ../conformance/typescript_runner.ts
+    - name: typescript-clean-consumer (22)
+      setup: [node]
+      node: "22"
+      run: ci/ts-consumer.sh
+    - name: typescript-clean-consumer (24)
+      setup: [node]
+      node: "24"
+      run: ci/ts-consumer.sh
+    - name: python-clean-consumer
+      setup: [uv]
+      run: ci/py-consumer.sh
+    - name: duplication
+      setup: [node]
+      run: |
+        npx --yes jscpd@5.4.2 --min-tokens 50 --threshold 3 --reporters console \
+          --ignore "**/node_modules/**,**/dist/**,**/__pycache__/**" \
+          typescript/src python/src conformance
+    # A secret deleted from the tree still ships in Git: scan the tree and the
+    # full history of every ref (-m: merge diffs too).
+    - name: secrets
+      setup: [go]
+      fetch_depth: 0
+      run: |
+        go install github.com/zricethezav/gitleaks/v8@v8.24.3
+        "$(go env GOPATH)/bin/gitleaks" dir --redact .
+        "$(go env GOPATH)/bin/gitleaks" git --redact --log-opts="--full-history --all -m" .
+    - name: zizmor
+      setup: [uv]
+      run: uvx zizmor@1.33.1 .
+
+tags:
+  - pattern: "v*"
+    publish: [pypi, npm]
+    environment: pypi
+    lanes:
+      - name: release gate
+        setup: [uv, node]
+        run: ci/release-gate.sh
