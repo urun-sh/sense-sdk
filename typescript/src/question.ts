@@ -7,7 +7,7 @@
 import { opsFor } from "./predicate.ts";
 import type { Predicate } from "./predicate.ts";
 
-export type QuestionKind = "noul" | "choice" | "score";
+export type QuestionKind = "noul" | "choice" | "score" | "text";
 
 /** noul criteria: an optional {true, false} description pair. */
 export interface NoulCriteria {
@@ -45,6 +45,7 @@ function parseCriteria(
   name: string,
   criteria: QuestionInit["criteria"],
 ): { options?: string[]; levels?: string[]; descriptions?: Record<string, string> } {
+  if (kind === "text") return {};
   if (kind === "score") return scoreCriteria(name, criteria);
   if (kind === "noul") return noulCriteria(name, criteria);
   return choiceCriteria(name, criteria);
@@ -163,7 +164,7 @@ export class Question {
 /** The §2 instructions envelope body (values, not the JSON string). Only
  * Jev's keys go on the wire: `type`, `instructions`, `criteria`, `modality` —
  * noul omits `criteria` when not given, choice sends the name -> description
- * map, score sends the ordered description array; `modality` only when set. */
+ * map, score sends the ordered description array, and text sends no criteria. */
 export function instructionsEnvelope(
   questions: readonly Question[],
   hz: number,

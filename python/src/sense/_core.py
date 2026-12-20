@@ -62,7 +62,7 @@ class QuestionKind(str, Enum):
     BOOL = "noul"
     CHOICE = "choice"
     SCORE = "score"
-
+    TEXT = "text"
 
 def _descriptions(criteria: Any, what: str) -> dict[str, str]:
     """A Jev-style name -> description criteria map: string keys, every
@@ -180,6 +180,8 @@ class Question:
         self.criteria = self._validate_criteria()
 
     def _validate_criteria(self) -> Any:
+        if self.kind is QuestionKind.TEXT:
+            return None
         if self.kind is QuestionKind.NOUL:
             if self.criteria is None:
                 return None
@@ -202,7 +204,9 @@ class Question:
             return ["true", "false"]
         if self.kind is QuestionKind.CHOICE:
             return list(self.criteria)
-        return list(self.criteria)
+        if self.kind is QuestionKind.SCORE:
+            return list(self.criteria)
+        return []
 
     # -- predicate sugar ---------------------------------------------------
     @property
@@ -294,12 +298,12 @@ class Question:
         exactly Jev's keys — ``type``, ``instructions``, ``criteria``,
         ``modality`` (only when set)."""
         entry: dict[str, Any] = {"type": self.kind.value, "instructions": self.instructions}
-        if self.kind is not QuestionKind.NOUL or self.criteria is not None:
+        if self.kind in (QuestionKind.CHOICE, QuestionKind.SCORE) or (self.kind is QuestionKind.NOUL and self.criteria is not None):
             entry["criteria"] = self.criteria
         if self.modality is not None:
             entry["modality"] = self.modality
-        return entry
 
+        return entry
 
 # ---------------------------------------------------------------------------
 # Results
@@ -317,6 +321,8 @@ class Result:
         "p",
         "distribution",
         "top",
+        "text",
+        "text_rev",
         "level",
         "_levels",
     )
@@ -331,6 +337,8 @@ class Result:
         p: float | None = None,
         distribution: dict[str, float] | None = None,
         top: Any = None,
+        text: str | None = None,
+        text_rev: int | None = None,
         level: str | None = None,
         levels: list[str] | None = None,
     ) -> None:
@@ -341,6 +349,8 @@ class Result:
         self.p = p
         self.distribution = distribution
         self.top = top
+        self.text = text
+        self.text_rev = text_rev
         self.level = level
         self._levels = levels
 
@@ -420,6 +430,8 @@ class _Answer:
     conf: float
     probs: Mapping[str, Any]
     choice: Any
+    text: Any
+    text_rev: Any
 
     @staticmethod
     def from_wire(ans: Mapping[str, Any], wave_id: int, qid: str) -> _Answer:
@@ -427,11 +439,7 @@ class _Answer:
             raise ProtocolError(f"wave {wave_id}: answer for {qid!r} is not an object")
         conf = ans.get("confidence")
         if conf is None:
-            # A skipped or unanswered question is a protocol error,
-            # never a silent false/hold.
             raise ProtocolError(f"wave {wave_id}: null answer for question {qid!r}")
-        # Absent or null means "no map"; any other non-object ([] , "", 0) is
-        # malformed rather than silently empty (TS parity: `?? {}`).
         probs = ans.get("probabilities")
         if probs is None:
             probs = {}
@@ -441,11 +449,28 @@ class _Answer:
             conf=_finite(conf, f"wave {wave_id}: confidence for {qid!r}"),
             probs=probs,
             choice=ans.get("choice"),
+            text=ans.get("text"),
+            text_rev=ans.get("text_rev"),
         )
-
 
 def _result_from(q: Question, ans: Mapping[str, Any], wave_id: int) -> Result:
     a = _Answer.from_wire(ans, wave_id, q.name)
+    if q.kind is QuestionKind.TEXT:
+        if not isinstance(a.text, str) or not a.text.strip():
+            raise ProtocolError(f"wave {wave_id}: text answer for {q.name!r} has no text")
+        if not isinstance(a.text_rev, int) or isinstance(a.text_rev, bool) or a.text_rev < 0:
+            raise ProtocolError(f"wave {wave_id}: text_rev for {q.name!r} is not a non-negative integer")
+        return Result(
+            wave_id=wave_id,
+            kind=q.kind,
+            confidence=a.conf,
+            value=a.text,
+            p=a.conf,
+            distribution={},
+            top=a.text,
+            text=a.text,
+            text_rev=a.text_rev,
+        )
     if q.kind is QuestionKind.NOUL:
         return _result_noul(q, ans, wave_id, a)
     if q.kind is QuestionKind.CHOICE:

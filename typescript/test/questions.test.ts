@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
-import { ProtocolError, Question, Sense, Session } from "../src/index.ts";
+import { ProtocolError, Question, Sense, Session, Wave } from "../src/index.ts";
 
 /** A wire that records what the session sends and lets the test play server events. */
 class FakeWire {
@@ -148,6 +148,17 @@ describe("question revisions", () => {
     await expect(latch).resolves.toMatchObject({ rev: 1 });
     await s.close();
   });
+
+});
+test("decodes a member text head and text revision", () => {
+  const q = new Question({ name: "text", kind: "text", instructions: "Return text" });
+  const w = Wave.decode([q], {
+    wave_id: 7,
+    t_ms: 42,
+    results: { text: { text: "hello", text_rev: 3, confidence: 0.9 } },
+  });
+  expect(w.result("text").text).toBe("hello");
+  expect(w.result("text").textRev).toBe(3);
 });
 
 describe("video questions (modality video, protocol §6.5)", () => {

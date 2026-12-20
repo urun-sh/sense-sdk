@@ -5,7 +5,7 @@ import { ProtocolError } from "./errors.ts";
 /** One question's answer in a wave. */
 export class Result {
   readonly id: string;
-  readonly kind: "noul" | "choice" | "score";
+  readonly kind: "noul" | "choice" | "score" | "text";
   readonly waveId: number;
   /** noul: boolean; choice: top option name; score: expected ordinal Σi·p. */
   readonly value: boolean | string | number;
@@ -14,18 +14,23 @@ export class Result {
   readonly confidence: number;
   /** Label-keyed probabilities (score: level names). */
   readonly distribution: Record<string, number>;
+  /** Text-head output and its member revision, when this is a text result. */
+  readonly text?: string;
+  readonly textRev?: number;
   /** argmax label ("true"/"false" for noul, option name, level name). */
   readonly top: string;
 
   constructor(init: {
     id: string;
-    kind: "noul" | "choice" | "score";
+    kind: "noul" | "choice" | "score" | "text";
     waveId: number;
     value: boolean | string | number;
     p: number;
     confidence: number;
     distribution: Record<string, number>;
     top: string;
+    text?: string;
+    textRev?: number;
   }) {
     this.id = init.id;
     this.kind = init.kind;
@@ -35,6 +40,8 @@ export class Result {
     this.confidence = init.confidence;
     this.distribution = init.distribution;
     this.top = init.top;
+    this.text = init.text;
+    this.textRev = init.textRev;
   }
 
   pOption(name: string): number {
@@ -190,14 +197,14 @@ function prob(v: unknown, what: string): number {
 }
 
 function decodeAnswerEnvelope(q: Question, ans: unknown): {
-  a: { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown };
+  a: { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown; text?: unknown; text_rev?: unknown };
   probs: Record<string, number>;
   confidence: number;
 } {
   if (typeof ans !== "object" || ans === null || Array.isArray(ans)) {
     throw new ProtocolError("protocol", `answer for "${q.name}" must be an object`);
   }
-  const a = ans as { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown };
+  const a = ans as { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown; text?: unknown; text_rev?: unknown };
   // A skipped answer is a protocol error, never a silent zero (Python parity).
   if (a.confidence === undefined || a.confidence === null) {
     throw new ProtocolError("missing_answer", `null answer for question "${q.name}"`);
@@ -274,8 +281,36 @@ function decodeChoiceResult(
   });
 }
 
+function decodeTextResult(
+  q: Question,
+  a: { text?: unknown; text_rev?: unknown },
+  confidence: number,
+  waveId: number,
+): Result {
+  if (typeof a.text !== "string" || a.text.trim() === "") {
+    throw new ProtocolError("protocol", `text answer for "${q.name}" has no text`);
+  }
+  const textRev = finite(a.text_rev, `text_rev for "${q.name}"`);
+  if (!Number.isInteger(textRev) || textRev < 0) {
+    throw new ProtocolError("protocol", `text_rev for "${q.name}" is not a non-negative integer`);
+  }
+  return new Result({
+    id: q.name,
+    kind: "text",
+    waveId,
+    value: a.text,
+    p: confidence,
+    confidence,
+    distribution: {},
+    top: a.text,
+    text: a.text,
+    textRev,
+  });
+}
+
 function decodeResult(q: Question, ans: unknown, waveId: number): Result {
   const { a, probs, confidence } = decodeAnswerEnvelope(q, ans);
+  if (q.kind === "text") return decodeTextResult(q, a, confidence, waveId);
   if (q.kind === "noul") {
     return decodeNoulResult(q, a, probs, confidence, waveId);
   }
