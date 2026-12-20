@@ -1370,7 +1370,10 @@ function pumpSource(
   const push = (chunk: unknown): void => {
     if (kind === "audio") session.emitAudio(toB64(chunk as Uint8Array | ArrayBuffer));
     else if (kind === "video") session.emitVideo(chunk as Uint8Array | ArrayBuffer);
-    else session.emitText(String(chunk), "append");
+    else {
+      const text = String(chunk);
+      if (!session.appendText(text)) session.emitText(text, "append");
+    }
   };
   if (typeof src === "function") {
     const done = (async () => {

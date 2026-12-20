@@ -270,4 +270,14 @@ describe("typed text for the running turn (protocol §5.3)", () => {
     expect(w.sent).toEqual([]);
     await s.close();
   });
+  test("attach text reaches the running turn without waiting for a reopen", async () => {
+    const { s, w } = await open(["a"]);
+    w.emit({ type: "session.created", session: { input_modalities: ["audio", "text"] } });
+    const state = s as unknown as { turnOpen: boolean };
+    state.turnOpen = true;
+    await s.attach({ text: ["mid-turn context"] });
+    await tick();
+    expect(w.sent).toEqual([typed("mid-turn context")]);
+    await s.close();
+  });
 });

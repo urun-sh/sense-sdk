@@ -229,9 +229,9 @@ SDK text modes are client-side conventions:
 - `replace` replaces the locally retained transcript.
 - `event` supplies one-shot text without adding it to that retained transcript.
 
-TypeScript sends the retained transcript and queued one-shot text when opening a turn. Python queues text items for its outbound sender and also sends its retained transcript when connecting. These modes do not guarantee deletion of conversation items already sent to the server. Text input can drive a turn without audio.
+TypeScript sends the retained transcript and queued one-shot text when opening a turn. Python sends its retained transcript when connecting; attached text is sent immediately when the running turn supports typed input, or queued for the next turn otherwise. These modes do not guarantee deletion of conversation items already sent to the server. Text input can drive a turn without audio.
 
-A server whose running turn reads typed text lists `"text"` in `input_modalities` in its `session.created` / `session.updated` session object. It takes a user `input_text` item sent mid-turn into the turn it is running, from its next waves on, and keeps the item for later turns, so the client needs no `response.cancel` and no new `response.create` to have it read. TypeScript's `session.appendText(text)` sends such an item at once and returns `true` only when the current connection's server lists `"text"`; otherwise it sends nothing and returns `false`, and the caller queues the text (`event` mode) for the next turn. A server that does not list `"text"` reads text items only when a turn opens.
+A server whose running turn reads typed text lists `"text"` in `input_modalities` in its `session.created` / `session.updated` session object. It takes a user `input_text` item sent mid-turn into the turn it is running, from its next waves on, and keeps the item for later turns, so the client needs no `response.cancel` and no new `response.create` to have it read. Both SDKs send such an item at once when the current connection lists `"text"`; otherwise attached text is queued for the next turn.
 
 ## 6. Waves
 
