@@ -101,10 +101,21 @@ def test_score_semantics():
     assert u.value == pytest.approx(0.4 + 2 * 0.5)  # expected ordinal
     assert u.top == u.level == "blocking, act now"  # the level's description
     assert u.p_at_least("time sensitive today") == pytest.approx(0.9)  # p1 + p2
+
+
     assert u.p_at_least(2) == pytest.approx(0.5)  # index form
     assert u.p_at_least(0) == pytest.approx(1.0)
     with pytest.raises(ProtocolError):
         u.p_at_least("nope")
+
+def test_text_head_decodes_member_text_revision():
+    q = Question(name="text", kind=QuestionKind.TEXT, instructions="Return text")
+    w = Wave.decode(
+        [q],
+        {"wave_id": 7, "t_ms": 42, "results": {"text": {"text": "hello", "text_rev": 3, "confidence": 0.9}}},
+    )
+    assert w.result("text").text == "hello"
+    assert w.result("text").text_rev == 3
 
 
 def test_missing_and_unknown_raise():
