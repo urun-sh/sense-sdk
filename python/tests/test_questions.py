@@ -1,4 +1,4 @@
-"""Question-set revisions on a live session: hot add/remove, deltas, re-latch (protocol §2.1)."""
+"""Question-set revisions on a live session: hot add/remove, live changes, re-latch (protocol §2.1)."""
 
 import asyncio
 import functools
@@ -7,7 +7,7 @@ import json
 import pytest
 import sense._session as sess_mod
 from sense import ProtocolError, Question, QuestionKind, Session
-from sense._core import WaveAssembler
+from sense._core import QuestionRevisions, WaveAssembler
 from sense._transport import Wire
 
 
@@ -60,12 +60,12 @@ async def ticks(n: int = 6) -> None:
 class Live:
     """A session on a fake wire, its waves collected as sorted question-name lists."""
 
-    def __init__(self, names: list[str], capabilities: list[str] | None = None) -> None:
+    def __init__(self, names: list[str], inputs: list[str] | None = None) -> None:
         self.s = Session(api_key="k")
         self.s.set_questions([noul(n) for n in names])
         self.w = QueueWire()
         self.waves: list[list[str]] = []
-        self.capabilities = capabilities
+        self.inputs = inputs
         self._pump: asyncio.Task | None = None
 
     async def __aenter__(self) -> "Live":
@@ -75,14 +75,15 @@ class Live:
         s._line_buf = ""
         s._qrev.reset(s.questions)
         asm = WaveAssembler(s._qrev)
+        asm.on_refused = s._on_questions_refused
 
         async def pump() -> None:
             async for wave in s._run_wire_loop(asm, self.w):
                 self.waves.append(sorted(wave.results))
 
         self._pump = asyncio.get_running_loop().create_task(pump())
-        if self.capabilities is not None:
-            self.w.emit({"type": "session.created", "session": {"capabilities": self.capabilities}})
+        if self.inputs is not None:
+            self.w.emit({"type": "session.created", "session": {"input_modalities": self.inputs}})
         await ticks()
         self.w.sent.clear()
         return self
@@ -91,6 +92,12 @@ class Live:
         assert self._pump is not None
         self._pump.cancel()
         await self.s.close()
+
+    def changes(self) -> list[tuple[int, list[str]]]:
+        """The question changes sent into the running turn: each one's revision and question names."""
+        params = [m.get("session", {}).get("params", {}) for m in self.w.sent]
+        sets = [json.loads(p["questions"]) for p in params if "questions" in p]
+        return [(s["rev"], list(s["questions"])) for s in sets]
 
     def wave(self, names: list[str], rev: int | None = None) -> None:
         """One wave answering ``names`` (all true), closed by a ``sense.wave`` boundary carrying ``rev``."""
@@ -135,25 +142,38 @@ async def test_a_wave_missing_an_answer_of_every_pending_revision_is_a_protocol_
 
 
 @in_loop
-async def test_with_deltas_adds_and_removes_in_one_tick_go_out_as_one_update_with_no_cancel():
-    async with Live(["a", "b"], ["questions.delta"]) as live:
+async def test_adds_and_removes_in_one_tick_go_into_the_running_turn_as_one_whole_set_with_no_cancel():
+    async with Live(["a", "b"], ["questions"]) as live:
         live.s.add_question(noul("c"))
         live.s.remove_questions(["a"])
         await ticks()
-        assert live.w.types() == ["session.questions.update"]
-        update = live.w.sent[0]
-        assert update["add"] == {"c": {"type": "noul", "instructions": "c?"}}
-        assert update["remove"] == ["a"]
+        assert live.w.types() == ["session.update"]
+        rev, names = live.changes()[0]
+        assert names == ["b", "c"]
         assert [q.name for q in live.s.questions] == ["b", "c"]
         # A tagged wave decodes against the revision it names, even while a newer one is out.
-        live.wave(["a", "b"], update["rev"] - 1)
-        live.wave(["b", "c"], update["rev"])
+        live.wave(["a", "b"], rev - 1)
+        live.wave(["b", "c"], rev)
         await ticks()
         assert live.waves == [["a", "b"], ["b", "c"]]
 
 
+def test_a_set_that_shares_no_question_with_the_old_one_drops_no_wave_and_each_ends_on_its_last_line():
+    revs = QuestionRevisions([noul("a"), noul("b")])
+    asm = WaveAssembler(revs)
+    new = revs.commit([noul("c")])
+
+    def feed(qid: str, rev: int):
+        return asm.feed_event({"event": "sense.decision", "id": qid, "t_ms": 0, "choice": True,
+                               "probabilities": {"true": 0.9, "false": 0.1}, "confidence": 0.9, "rev": rev})
+
+    assert feed("a", 0) is None
+    assert sorted(feed("b", 0).results) == ["a", "b"]
+    assert sorted(feed("c", new).results) == ["c"]
+
+
 @in_loop
-async def test_without_deltas_a_removal_waits_for_the_next_add_or_the_delay():
+async def test_a_server_that_takes_no_live_change_gets_a_removal_with_the_next_add_or_after_the_delay():
     async with Live(["a", "b"]) as live:
         live.s.remove_questions(["b"])
         await ticks()
@@ -183,20 +203,24 @@ async def test_a_lone_removal_goes_out_when_the_delay_ends(monkeypatch):
 
 
 @in_loop
-async def test_question_invalid_rolls_the_set_back_and_fails_the_latch():
-    async with Live(["a"], ["questions.delta"]) as live:
+async def test_a_refused_revision_rolls_the_set_back_and_its_number_is_never_used_again():
+    async with Live(["a"], ["questions"]) as live:
         latch = live.s.add_question(noul("bad"))
         await ticks()
-        rev = live.w.sent[0]["rev"]
-        live.w.emit({"type": "error", "error": {"code": "question_invalid", "message": "bad criteria", "rev": rev}})
-        with pytest.raises(ProtocolError, match="question_invalid"):
+        rev = live.changes()[0][0]
+        line = json.dumps({"event": "sense.questions", "rev": rev, "error": "bad criteria"})
+        live.w.emit({"type": "response.output_text.delta", "delta": line + "\n"})
+        with pytest.raises(ProtocolError, match="question_invalid: bad criteria"):
             await asyncio.wait_for(latch, 5)
         assert [q.name for q in live.s.questions] == ["a"]
+        live.s.set_questions([noul("b")])
+        await ticks()
+        assert live.changes()[1] == (rev + 1, ["b"])
 
 
 @in_loop
 async def test_an_unchanged_re_add_sends_nothing_and_settles_on_the_next_wave():
-    async with Live(["a"], ["questions.delta"]) as live:
+    async with Live(["a"], ["questions"]) as live:
         latch = live.s.add_question(noul("a"))
         await ticks()
         assert live.w.types() == []
@@ -205,13 +229,11 @@ async def test_an_unchanged_re_add_sends_nothing_and_settles_on_the_next_wave():
 
 
 @in_loop
-async def test_session_update_carries_the_revision_once_the_server_takes_deltas():
-    async with Live(["a"], ["questions.delta"]) as live:
-        live.s.set_questions([noul("b")])
+async def test_an_empty_set_stops_the_running_turn():
+    async with Live(["a"], ["questions"]) as live:
+        live.s.set_questions([])
         await ticks()
-        update = live.w.sent[-1]
-        assert update["type"] == "session.update"
-        assert update["rev"] == live.s._qrev.rev
+        assert live.w.types() == ["response.cancel", "session.update"]
 
 
 # -- video questions: per-frame visual waves (protocol §6.5) ---------------------
