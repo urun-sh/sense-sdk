@@ -6,7 +6,7 @@ import json
 
 import pytest
 import sense._session as sess_mod
-from sense import ProtocolError, Question, QuestionKind, Session
+from sense import PointAnswer, ProtocolError, Question, QuestionKind, Session
 from sense._core import WaveAssembler
 from sense._transport import Wire
 
@@ -266,6 +266,44 @@ def test_a_server_that_does_not_split_answers_every_question_on_one_wave():
     assert asm.feed_line(decisions(["screen"], 0.9, False)[0]) is None
     wave = asm.feed_line(decisions(["said"], 0.1, False)[0])
     assert wave is not None and sorted(wave.results) == ["said", "screen"]
+
+
+# -- point questions: point waves (protocol §6.6) --------------------------------
+
+
+def test_each_point_answer_is_delivered_at_once_and_audio_waves_answer_the_rest():
+    where = Question("where", QuestionKind.POINT, instructions="Click Save")
+    assert where.to_envelope() == {"type": "point", "instructions": "Click Save"}
+    asm = WaveAssembler([noul("said"), where])
+    answer = {"event": "sense.decision", "id": "where", "t_ms": 0, "wave": "point", "choice": None, "probabilities": {},
+              "confidence": 0.8, "point": [0.25, 0.5], "bbox": [0.2, 0.4, 0.3, 0.6], "visible": 0.9,
+              "instructions": "Click Save", "media_ref": "ab12"}
+    said = decisions(["said"], 0.9, False)[0]
+    assert asm.feed_line(said) is None
+    wave = asm.feed_event(answer)
+    assert wave is not None and sorted(wave.results) == ["where"]
+    assert wave.results["where"].point == PointAnswer(0.25, 0.5, (0.2, 0.4, 0.3, 0.6), 0.9, "Click Save", "ab12")
+    wave = asm.feed_event({**answer, "instructions": "Click Cancel", "visible": None})
+    assert wave is not None
+    point = wave.results["where"].point
+    assert (point.target, point.visible) == ("Click Cancel", None)
+    wave = asm.feed_line(said)
+    assert wave is not None and sorted(wave.results) == ["said"]
+    with pytest.raises(ProtocolError):  # a failed point question is an error, never a point
+        asm.feed_event({**answer, "confidence": None, "skipped": True})
+
+
+def test_point_at_sends_one_control_line_into_the_running_turn():
+    async def go() -> None:
+        s = Session(api_key="k")
+        assert s.point_at("Click Cancel") is False
+        wire = QueueWire()
+        s._wire, s._loop, s._live_text, s._turn_open = wire, asyncio.get_running_loop(), True, True
+        assert s.point_at(" Click\n Cancel ") is True
+        await asyncio.wait_for(wire.got_send.wait(), 1)
+        assert wire.sent[0]["item"]["content"] == [{"type": "input_text", "text": "[point] Click Cancel"}]
+
+    asyncio.run(go())
 
 
 def test_the_models_own_settings_ride_session_update_only_when_given():

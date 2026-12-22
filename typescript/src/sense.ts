@@ -57,6 +57,12 @@ export class Sense {
     return this.register({ name, kind: "score", ...opts });
   }
 
+  /** Register a point question: where on the newest video frame is the thing
+   * `instructions` names? `session.pointAt(...)` names another (protocol §6.6). */
+  point(name: string, opts: { instructions: string }): Question {
+    return this.register({ name, kind: "point", ...opts });
+  }
+
   private register(init: QuestionInit): Question {
     const q = new Question(init);
     const i = this.questions.findIndex((x) => x.name === q.name);

@@ -28,6 +28,7 @@ from typing import Any
 import aiohttp
 
 from ._core import (
+    WAVE_KINDS,
     Context,
     Latch,
     OutOfCreditsError,
@@ -618,6 +619,17 @@ class Session:
         loop.create_task(self._send(wire, self._text_item(text)))
         return True
 
+    def point_at(self, instruction: str) -> bool:
+        """Name what the point questions point at (protocol §6.6), sent now:
+        they answer it on the newest frame, and on each changed frame after
+        it, until the next call. An answer's ``point.target`` and
+        ``point.frame`` say which instruction and frame it is for. Returns
+        False, sending nothing, when the running turn does not read typed text."""
+        target = " ".join(instruction.split())
+        if not target:
+            raise ValueError("point_at needs a non-empty instruction")
+        return self._append_text(f"[point] {target}")
+
     def _wake_up(self) -> None:
         wake, loop = self._wake, self._loop
         if wake is None or loop is None or not loop.is_running():
@@ -1073,9 +1085,9 @@ class Session:
             self._protocol_error(exc)
             return None
 
-    def _flush(self, asm: WaveAssembler, visual: bool) -> Wave | None:
+    def _flush(self, asm: WaveAssembler, kind: str) -> Wave | None:
         try:
-            return asm.flush(visual=visual)
+            return asm.flush(kind=kind)
         except ProtocolError as exc:
             self._protocol_error(exc)
             return None
@@ -1343,15 +1355,15 @@ class Session:
         return True
 
     async def _complete_turn(self, asm: WaveAssembler) -> AsyncIterator[Wave]:
-        """Flush any pending decision line, then flush the assembler's audio and visual waves."""
+        """Flush any pending decision line, then every wave the assembler still holds."""
         if self._line_buf.strip():
             wave = self._feed_line(asm, self._line_buf)
             self._line_buf = ""
             if wave is not None:
                 self._accept(wave)
                 yield wave
-        for visual in (False, True):
-            wave = self._flush(asm, visual)
+        for kind in WAVE_KINDS:
+            wave = self._flush(asm, kind)
             if wave is not None:
                 self._accept(wave)
                 yield wave

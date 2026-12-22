@@ -63,6 +63,7 @@ class QuestionKind(str, Enum):
     CHOICE = "choice"
     SCORE = "score"
     TEXT = "text"
+    POINT = "point"
 
 def _descriptions(criteria: Any, what: str) -> dict[str, str]:
     """A Jev-style name -> description criteria map: string keys, every
@@ -180,7 +181,7 @@ class Question:
         self.criteria = self._validate_criteria()
 
     def _validate_criteria(self) -> Any:
-        if self.kind is QuestionKind.TEXT:
+        if self.kind in (QuestionKind.TEXT, QuestionKind.POINT):
             return None
         if self.kind is QuestionKind.NOUL:
             if self.criteria is None:
@@ -305,6 +306,25 @@ class Question:
 
         return entry
 
+
+@dataclass(frozen=True)
+class PointAnswer:
+    """Where a point question points (protocol §6.6). Coordinates are fractions
+    of the frame from its top left; on a frame that is not 16:9 the model also
+    sees the padding around it, so one can fall just outside 0..1."""
+
+    x: float
+    y: float
+    #: The element's box: left, top, right, bottom.
+    bbox: tuple[float, float, float, float]
+    #: P(the target is on the screen), when the server scores it.
+    visible: float | None
+    #: The instruction this answers.
+    target: str
+    #: The frame this answers: the sha1 (hex) of its JPEG bytes as sent.
+    frame: str
+
+
 # ---------------------------------------------------------------------------
 # Results
 # ---------------------------------------------------------------------------
@@ -323,6 +343,7 @@ class Result:
         "top",
         "text",
         "text_rev",
+        "point",
         "level",
         "_levels",
     )
@@ -339,6 +360,7 @@ class Result:
         top: Any = None,
         text: str | None = None,
         text_rev: int | None = None,
+        point: PointAnswer | None = None,
         level: str | None = None,
         levels: list[str] | None = None,
     ) -> None:
@@ -351,6 +373,7 @@ class Result:
         self.top = top
         self.text = text
         self.text_rev = text_rev
+        self.point = point
         self.level = level
         self._levels = levels
 
@@ -471,11 +494,44 @@ def _result_from(q: Question, ans: Mapping[str, Any], wave_id: int) -> Result:
             text=a.text,
             text_rev=a.text_rev,
         )
+    if q.kind is QuestionKind.POINT:
+        return _result_point(q, ans, wave_id, a)
     if q.kind is QuestionKind.NOUL:
         return _result_noul(q, ans, wave_id, a)
     if q.kind is QuestionKind.CHOICE:
         return _result_choice(q, wave_id, a)
     return _result_score(q, ans, wave_id, a)
+
+
+def _numbers(v: Any, n: int, what: str) -> tuple[float, ...]:
+    if not isinstance(v, (list, tuple)) or len(v) != n:
+        raise ProtocolError(f"{what} is not {n} numbers: {v!r}")
+    return tuple(_finite(x, what) for x in v)
+
+
+def _result_point(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer) -> Result:
+    target, frame, visible = ans.get("instructions"), ans.get("media_ref"), ans.get("visible")
+    if not isinstance(target, str) or not isinstance(frame, str):
+        raise ProtocolError(f"wave {wave_id}: point answer for {q.name!r} does not name its target and frame")
+    x, y = _numbers(ans.get("point"), 2, f"wave {wave_id}: point for {q.name!r}")
+    left, top, right, bottom = _numbers(ans.get("bbox"), 4, f"wave {wave_id}: bbox for {q.name!r}")
+    return Result(
+        wave_id=wave_id,
+        kind=q.kind,
+        confidence=a.conf,
+        value=a.conf,
+        p=a.conf,
+        distribution={},
+        top="",
+        point=PointAnswer(
+            x=x,
+            y=y,
+            bbox=(left, top, right, bottom),
+            visible=None if visible is None else _prob(visible, f"wave {wave_id}: visible for {q.name!r}"),
+            target=target,
+            frame=frame,
+        ),
+    )
 
 
 def _result_noul(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer) -> Result:
@@ -863,14 +919,22 @@ def _settle_quietly(fut: asyncio.Future) -> None:
         fut.exception()
 
 
-def wave_sets(questions: list[Question], visual: bool) -> list[list[Question]]:
-    """The question sets one wave of a revision may answer (protocol §6.5): a
-    visual wave answers the ``modality="video"`` questions; an audio wave the
-    others, or every question on a server that does not split by modality."""
-    video = [q for q in questions if q.modality == "video"]
-    if visual:
+#: Which wave a decision record belongs to: its ``wave`` tag, or the audio cadence without one.
+WAVE_KINDS = ("audio", "visual", "point")
+
+
+def wave_sets(questions: list[Question], kind: str) -> list[list[Question]]:
+    """The question sets one wave of a revision may answer: a point wave
+    answers the point questions (protocol §6.6) and a visual wave the
+    ``modality="video"`` questions (§6.5); an audio wave the others, or every
+    question but the point ones on a server that does not split by modality."""
+    if kind == "point":
+        return [[q for q in questions if q.kind is QuestionKind.POINT]]
+    decided = [q for q in questions if q.kind is not QuestionKind.POINT]
+    video = [q for q in decided if q.modality == "video"]
+    if kind == "visual":
         return [video]
-    return [questions, [q for q in questions if q.modality != "video"]] if video else [questions]
+    return [decided, [q for q in decided if q.modality != "video"]] if video else [decided]
 
 
 class QuestionRevisions:
@@ -924,10 +988,10 @@ class QuestionRevisions:
         return fut
 
     def decode(
-        self, payload: Mapping[str, Any], tag: int | None = None, now: float | None = None, visual: bool = False
+        self, payload: Mapping[str, Any], tag: int | None = None, now: float | None = None, kind: str = "audio"
     ) -> Wave:
-        """Decode one assembled wave; ``visual`` for a per-frame visual wave
-        (§6.5). ``tag`` is the server's ``rev``, when it sent one; a tag that
+        """Decode one assembled wave of the given :data:`WAVE_KINDS` kind.
+        ``tag`` is the server's ``rev``, when it sent one; a tag that
         names no pending revision (a server that numbers its own) falls back to
         matching the answer ids."""
         raw = payload.get("results") or {}
@@ -936,10 +1000,10 @@ class QuestionRevisions:
             return len(qs) == len(raw) and all(q.name in raw for q in qs)
 
         tagged = [r for r in self._revs if r.rev == tag] if tag is not None else []
-        candidates = tagged or [r for r in reversed(self._revs) if any(map(exact, wave_sets(r.questions, visual)))]
+        candidates = tagged or [r for r in reversed(self._revs) if any(map(exact, wave_sets(r.questions, kind)))]
         first_err: ProtocolError | None = None
         for r in candidates:
-            sets = wave_sets(r.questions, visual)
+            sets = wave_sets(r.questions, kind)
             for qs in sorted(sets, key=lambda s: not exact(s)):
                 try:
                     wave = Wave.decode(qs, payload)
@@ -951,7 +1015,7 @@ class QuestionRevisions:
         if first_err is not None:
             raise first_err
         # No revision has exactly these ids: report against the newest.
-        return Wave.decode(wave_sets(self.current, visual)[0], payload)
+        return Wave.decode(wave_sets(self.current, kind)[0], payload)
 
     def _answer(self, r: _Revision, now: float) -> None:
         self._answered_rev = max(self._answered_rev, r.rev)
@@ -1000,20 +1064,21 @@ class WaveAssembler:
 
     A line for a qid already in the accumulator ends the previous wave; a
     ``sense.wave`` boundary line flushes explicitly; turn end flushes. Visual
-    wave lines (``"wave": "visual"``, protocol §6.5) assemble apart and flush
-    the moment they answer every video question. Each wave decodes against the
-    question-set revision it answers (:class:`QuestionRevisions`); an
-    incomplete wave raises :class:`ProtocolError` (never silently defaulted).
+    and point wave lines (``"wave": "visual"`` / ``"point"``, protocol §6.5,
+    §6.6) assemble apart and flush the moment they answer every question of
+    their set. Each wave decodes against the question-set revision it answers
+    (:class:`QuestionRevisions`); an incomplete wave raises
+    :class:`ProtocolError` (never silently defaulted).
     """
 
     def __init__(self, questions: Iterable[Question] | QuestionRevisions, wave_id_start: int = 0) -> None:
         self.revisions = questions if isinstance(questions, QuestionRevisions) else QuestionRevisions(questions)
         self.next_wave_id = wave_id_start
         self.on_decision: Callable[[], None] | None = None
-        #: The waves being assembled, keyed by ``visual``.
-        self._acc: dict[bool, dict[str, dict[str, Any]]] = {False: {}, True: {}}
+        #: The waves being assembled, by kind.
+        self._acc: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in WAVE_KINDS}
         #: The ``rev`` tag of each wave being assembled, when the server sends one.
-        self._acc_rev: dict[bool, int | None] = {False: None, True: None}
+        self._acc_rev: dict[str, int | None] = dict.fromkeys(WAVE_KINDS)
 
     def feed_line(self, line: str) -> Wave | None:
         """Feed one text-delta line; returns a completed wave or None."""
@@ -1030,13 +1095,14 @@ class WaveAssembler:
 
     def feed_event(self, ev: Mapping[str, Any]) -> Wave | None:
         name = ev.get("event")
-        visual = ev.get("wave") == "visual"
+        tag = ev.get("wave")
+        kind = tag if tag in ("visual", "point") else "audio"
         if name == "sense.wave":
             # Prefer the server's wave id when the boundary supplies one.
             boundary = ev.get("wave_id", ev.get("seq"))
             if isinstance(boundary, int):
                 self.next_wave_id = max(self.next_wave_id, boundary)
-            return self.flush(_rev_of(ev), visual)
+            return self.flush(_rev_of(ev), kind)
         if name != "sense.decision":
             # Tolerate decision lines that omit the event name but carry the
             # answer shape (older lanes).
@@ -1046,35 +1112,35 @@ class WaveAssembler:
         if not qid:
             return None
         qid = str(qid)
-        acc = self._acc[visual]
+        acc = self._acc[kind]
         flushed = None
         if qid in acc:
-            flushed = self.flush(visual=visual)  # repeat qid => previous wave ended
-            acc = self._acc[visual]
+            flushed = self.flush(kind=kind)  # repeat qid => previous wave ended
+            acc = self._acc[kind]
         acc[qid] = dict(ev)
-        if self._acc_rev[visual] is None:
-            self._acc_rev[visual] = _rev_of(ev)
+        if self._acc_rev[kind] is None:
+            self._acc_rev[kind] = _rev_of(ev)
         if self.on_decision is not None:
             self.on_decision()
-        if visual and flushed is None:
-            return self._flush_complete_visual()
+        if kind != "audio" and flushed is None:
+            return self._flush_complete(kind)
         return flushed
 
-    def _flush_complete_visual(self) -> Wave | None:
-        """The next visual wave comes only with the next new frame: deliver this
-        one the moment it answers every video question."""
-        acc = self._acc[True]
-        video = wave_sets(self.revisions.current, True)[0]
-        return self.flush(visual=True) if len(video) == len(acc) and all(q.name in acc for q in video) else None
+    def _flush_complete(self, kind: str) -> Wave | None:
+        """The next visual or point wave comes only with the next new frame or
+        target: deliver this one the moment it answers every question of its set."""
+        acc = self._acc[kind]
+        wanted = wave_sets(self.revisions.current, kind)[0]
+        return self.flush(kind=kind) if len(wanted) == len(acc) and all(q.name in acc for q in wanted) else None
 
-    def flush(self, boundary_rev: int | None = None, visual: bool = False) -> Wave | None:
-        """Flush one accumulator as a wave (``visual``: the per-frame one);
+    def flush(self, boundary_rev: int | None = None, kind: str = "audio") -> Wave | None:
+        """Flush one accumulator as a wave (its :data:`WAVE_KINDS` kind);
         ``boundary_rev`` is the revision its ``sense.wave`` boundary carried.
         Incomplete waves raise."""
-        acc = self._acc[visual]
-        tag = self._acc_rev[visual] if self._acc_rev[visual] is not None else boundary_rev
-        self._acc[visual] = {}
-        self._acc_rev[visual] = None
+        acc = self._acc[kind]
+        tag = self._acc_rev[kind] if self._acc_rev[kind] is not None else boundary_rev
+        self._acc[kind] = {}
+        self._acc_rev[kind] = None
         if not acc:
             return None
         wave_id = self.next_wave_id
@@ -1098,7 +1164,9 @@ class WaveAssembler:
             }
             if ev.get("score") is not None:
                 results[qid]["score"] = ev["score"]
-        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag, visual=visual)
+            if kind == "point":
+                results[qid] |= {k: ev.get(k) for k in ("point", "bbox", "visible", "instructions", "media_ref")}
+        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag, kind=kind)
 
 
 # ---------------------------------------------------------------------------

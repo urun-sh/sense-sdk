@@ -5,7 +5,7 @@ import { checkBaseUrl, connectWire, DialRefused } from "./transport.ts";
 import type { Transport, Wire, WireDialer } from "./transport.ts";
 import { Question, instructionsEnvelope } from "./question.ts";
 import { Wave } from "./wave.ts";
-import { QuestionRevisions, waveSets, type Latch } from "./revisions.ts";
+import { QuestionRevisions, waveSets, type Latch, type WaveKind } from "./revisions.ts";
 import { Context } from "./context.ts";
 import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
 
@@ -208,10 +208,11 @@ export class Session {
   private transcript = "";
   private waveQueue: Wave[] = [];
   private waveWaiters: ((w: Wave | null) => void)[] = [];
-  /** The waves being assembled (§6.3): audio-cadence and per-frame visual (§6.5) lines arrive on one stream. */
-  private readonly assembly: Record<"audio" | "visual", Assembly> = {
+  /** The waves being assembled (§6.3): audio-cadence, per-frame visual (§6.5) and point (§6.6) lines arrive on one stream. */
+  private readonly assembly: Record<WaveKind, Assembly> = {
     audio: { answers: new Map(), rev: undefined, tMs: 0 },
     visual: { answers: new Map(), rev: undefined, tMs: 0 },
+    point: { answers: new Map(), rev: undefined, tMs: 0 },
   };
   private turnOpen = false;
   private audioPending = false;
@@ -585,6 +586,16 @@ export class Session {
     return true;
   }
 
+  /** Names what the point questions point at (protocol §6.6), sent now: they answer it on the newest
+   * frame, and on each changed frame after it, until the next call. An answer's `point.target` and
+   * `point.frame` say which instruction and frame it is for. Returns false, sending nothing, when the
+   * running turn does not read typed text (see `appendText`). */
+  pointAt(instruction: string): boolean {
+    const target = instruction.trim().replace(/\s+/g, " ");
+    if (!target) throw new Error("pointAt needs a non-empty instruction");
+    return this.appendText(`[point] ${target}`);
+  }
+
   // ---- wire ---------------------------------------------------------------
 
   private sendJson(obj: unknown): void {
@@ -629,8 +640,7 @@ export class Session {
         max_output_tokens: TURN_TOKEN_BUDGET,
       },
     });
-    this.assembly.audio.answers.clear();
-    this.assembly.visual.answers.clear();
+    for (const a of Object.values(this.assembly)) a.answers.clear();
     this.turnOpen = true;
     this.inputSinceTurn = 0;
     this.stats.turns++;
@@ -729,8 +739,7 @@ export class Session {
     // and no wave of an older revision can still arrive.
     this.deltaCapable = false;
     this.liveText = false;
-    this.assembly.audio.rev = undefined;
-    this.assembly.visual.rev = undefined;
+    for (const a of Object.values(this.assembly)) a.rev = undefined;
     this.qrev.reset(this.registry);
     // A fresh server session has no in-flight response: a cancel left
     // unsettled on the old wire must not delay the first turn on the new one.
@@ -840,8 +849,7 @@ export class Session {
       this.transcript = "";
       this.oneShotText = [];
     }
-    this.assembly.audio.answers.clear();
-    this.assembly.visual.answers.clear();
+    for (const a of Object.values(this.assembly)) a.answers.clear();
     this.stats.reconnects++;
     return healing;
   }
@@ -954,8 +962,7 @@ export class Session {
   }
 
   private onTurnCompleted(): void {
-    this.flushAccumulator();
-    this.flushAccumulator(undefined, true);
+    for (const kind of ["audio", "visual", "point"] as const) this.flushAccumulator(undefined, kind);
     this.turnOpen = false;
     // Every terminal ends the in-flight response, so any pending cancel or
     // refusal is settled; wake the drive so the reopen does not wait for its
@@ -1091,42 +1098,43 @@ export class Session {
 
   /** §6.3 client-side wave assembly: one decision line per question per wave;
    * a repeat qid closes the previous wave. A visual wave (`wave: "visual"`,
-   * §6.5) assembles apart and is delivered the moment it answers every video
-   * question: the next one comes only with the next new frame. */
+   * §6.5) or point wave (`wave: "point"`, §6.6) assembles apart and is
+   * delivered the moment it answers every question of its set: the next one
+   * comes only with the next new frame or target. */
   private onDecisionLine(line: string): void {
     const parsed = decisionEvent(line);
     if (!parsed) return;
     const { ev, rev } = parsed;
-    const visual = ev.wave === "visual";
+    const kind: WaveKind = ev.wave === "visual" || ev.wave === "point" ? ev.wave : "audio";
     if (ev.event === "sense.wave") {
-      this.flushAccumulator(rev, visual);
+      this.flushAccumulator(rev, kind);
       return;
     }
     const qid = String(ev.id ?? ev.question ?? "");
-    if (qid) this.assemble(qid, ev, rev, visual);
+    if (qid) this.assemble(qid, ev, rev, kind);
   }
 
-  /** Adds one decision line to its wave; a visual wave is delivered the moment it answers every video question. */
-  private assemble(qid: string, ev: Record<string, unknown>, rev: number | undefined, visual: boolean): void {
-    const a = this.assembly[visual ? "visual" : "audio"];
-    if (a.answers.has(qid)) this.flushAccumulator(undefined, visual);
+  /** Adds one decision line to its wave; a visual or point wave is delivered the moment it is complete. */
+  private assemble(qid: string, ev: Record<string, unknown>, rev: number | undefined, kind: WaveKind): void {
+    const a = this.assembly[kind];
+    if (a.answers.has(qid)) this.flushAccumulator(undefined, kind);
     a.answers.set(qid, ev);
     a.rev ??= rev;
     a.tMs = mediaTime(ev) ?? a.tMs;
     this.stats.decisions++;
-    if (visual) this.flushCompleteVisual();
+    if (kind !== "audio") this.flushComplete(kind);
   }
 
-  /** Deliver the visual wave once it answers every video question of the current set. */
-  private flushCompleteVisual(): void {
-    const answers = this.assembly.visual.answers;
-    const video = waveSets(this.qrev.current, true)[0]!;
-    if (video.length === answers.size && video.every((q) => answers.has(q.name))) this.flushAccumulator(undefined, true);
+  /** Deliver a visual or point wave once it answers every question of its set. */
+  private flushComplete(kind: WaveKind): void {
+    const answers = this.assembly[kind].answers;
+    const set = waveSets(this.qrev.current, kind)[0]!;
+    if (set.length === answers.size && set.every((q) => answers.has(q.name))) this.flushAccumulator(undefined, kind);
   }
 
   /** Decode and deliver the accumulated wave; `boundaryRev` is the revision its `sense.wave` boundary carried. */
-  private flushAccumulator(boundaryRev?: number, visual = false): void {
-    const a = this.assembly[visual ? "visual" : "audio"];
+  private flushAccumulator(boundaryRev?: number, kind: WaveKind = "audio"): void {
+    const a = this.assembly[kind];
     if (a.answers.size === 0) return;
     const payload = {
       wave_id: this.waveSeq,
@@ -1137,7 +1145,7 @@ export class Session {
     const tag = a.rev ?? boundaryRev;
     a.rev = undefined;
     try {
-      const wave = this.qrev.decode(payload, tag, Date.now(), visual);
+      const wave = this.qrev.decode(payload, tag, Date.now(), kind);
       this.waveSeq++;
       this.stats.waves++;
       this.deliver(wave);
