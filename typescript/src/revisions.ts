@@ -43,6 +43,8 @@ export class QuestionRevisions {
   private revs: Revision[];
   private waiters: Waiter[] = [];
   private answeredRev = -1;
+  /** The last number given out; a refused one stays used. */
+  private lastRev = 0;
 
   constructor(questions: readonly Question[] = []) {
     this.revs = [{ rev: 0, questions: questions.slice(), sentAt: 0 }];
@@ -65,14 +67,19 @@ export class QuestionRevisions {
 
   /** A new revision went out: older ones stay decodable until a wave of this one arrives. */
   commit(questions: readonly Question[], now = Date.now()): number {
-    const rev = this.rev + 1;
+    const rev = ++this.lastRev;
     this.revs.push({ rev, questions: questions.slice(), sentAt: now });
     return rev;
   }
 
+  /** The questions of revision `rev`, while a wave of it can still arrive. */
+  sent(rev: number | undefined): readonly Question[] | undefined {
+    return this.revs.find((r) => r.rev === rev)?.questions;
+  }
+
   /** A fresh wire got the whole set: nothing older can still arrive. */
   reset(questions: readonly Question[], now = Date.now()): number {
-    const rev = this.rev + 1;
+    const rev = ++this.lastRev;
     this.revs = [{ rev, questions: questions.slice(), sentAt: now }];
     return rev;
   }
@@ -126,8 +133,9 @@ export class QuestionRevisions {
     this.waiters = this.waiters.filter((x) => x.rev > r.rev);
   }
 
-  /** The server refused revision `rev` (`question_invalid`): it keeps the
-   * previous one. Returns the questions now current, or null if `rev` is unknown. */
+  /** The server refused revision `rev`: it keeps the previous one. Returns the
+   * questions now current, or null if `rev` is unknown. The number is never
+   * used again, so a server can tell the next set from the refused one. */
   refuse(rev: number, err: Error): readonly Question[] | null {
     const i = this.revs.findIndex((r) => r.rev === rev);
     if (i < 0) return null;

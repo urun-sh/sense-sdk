@@ -30,11 +30,11 @@ const RESPONSE_TERMINALS: Record<string, true> = {
 /** Session info events: they carry the server's capabilities. */
 const SESSION_INFO: Record<string, true> = { "session.created": true, "session.updated": true };
 
-/** A decision or wave-boundary line of the text stream (protocol §6.3), parsed, with the revision it is tagged with. */
+/** A decision, wave-boundary or question-refusal line of the text stream (protocol §2.1, §6.3), parsed, with its revision. */
 function decisionEvent(line: string): { ev: Record<string, unknown>; rev: number | undefined } | undefined {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{")) return undefined;
-  if (!trimmed.includes('"sense.wave"') && !trimmed.includes('"sense.decision"')) return undefined;
+  if (!/"sense\.(wave|decision|questions)"/.test(trimmed)) return undefined;
   let ev: Record<string, unknown>;
   try {
     ev = JSON.parse(trimmed) as Record<string, unknown>;
@@ -64,11 +64,9 @@ const MAX_QUEUED_WAVES = 512;
 /** Per named audio source, chunks held client-side (~60 s of 40 ms chunks);
  * the oldest is dropped beyond this (Python parity). */
 const MAX_PENDING_AUDIO_CHUNKS = 1500;
-/** Without server deltas, a removal waits this long for an add to ride with,
- * so it costs no blind window of its own (protocol §2.1). */
+/** Without live question changes, a removal waits this long for an add to ride
+ * with, so it costs no blind window of its own (protocol §2.1). */
 const REMOVE_DELAY_MS = 3_000;
-/** The server capability that applies question deltas without a cancel. */
-const DELTA_CAPABILITY = "questions.delta";
 
 /** Explicit presence (owner GO 2026-11-16, hub-primary): the proxy holds a
  * pooled seat only while the client says it is present. The signal is the
@@ -225,8 +223,9 @@ export class Session {
   private pendingLatches: ((rev: number) => void)[] = [];
   private flushQueued = false;
   private removeTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The server applies `session.questions.update` without a cancel. */
-  private deltaCapable = false;
+  /** The server's running turn takes a question change (its session info
+   * lists `"questions"` in `input_modalities`, protocol §2.1). */
+  private liveQuestions = false;
   /** The server's running turn reads a typed user line (its session info
    * lists `"text"` in `input_modalities`, protocol §5.3). */
   private liveText = false;
@@ -310,28 +309,26 @@ export class Session {
     return this.laneEndedAt > 0 ? "reconnecting" : "connecting";
   }
 
-  /** Replace the whole question registry (adds, edits AND removals) and push
-   * the updated instructions envelope as `session.update` (§2: the proxy
-   * latches it and folds it into the per-turn envelope). A mid-turn schema
-   * change takes effect at the NEXT turn open — and a live cadence turn
-   * never ends on its own ("a stream, not a completion") — so this also
-   * barges in FIRST: an envelope sent while a response is streaming wedges
-   * the lane; cancel, then latch the new schema for the reopened turn. */
+  /** Replace the whole question registry (adds, edits AND removals). A server
+   * that takes question changes into its running turn (protocol §2.1) answers
+   * the old set until the wave that answers the new one. Any other server
+   * reads questions only at a turn open, and a live cadence turn never ends
+   * on its own, so there this barges in and re-latches: no waves until the
+   * reopened turn answers. */
   setQuestions(questions: Question[]): void {
     this.touch();
     this.registry = [];
     for (const q of questions) this.addQuestionRaw(q);
     this.pendingAdd.clear();
     this.pendingRemove.clear();
-    this.pushRevision(null);
+    this.pushRevision();
   }
 
   /** Add (or replace, by name) questions without dropping the others. Every
-   * add and remove made in one microtask goes out as one revision: with
-   * server deltas as `session.questions.update` (no cancel), else as the
-   * same re-latch as {@link setQuestions}. Resolves at the first wave that
-   * answers the revision carrying them (`ms`: the re-latch cost); rejects if
-   * the server refuses it (`question_invalid`) or the session closes. */
+   * add and remove made in one microtask goes out as one revision, the way
+   * {@link setQuestions} sends it. Resolves at the first wave that answers the
+   * revision carrying them (`ms`: the re-latch cost); rejects if the server
+   * refuses it (`question_invalid`) or the session closes. */
   addQuestions(questions: Question[]): Promise<Latch> {
     for (const q of questions) {
       this.pendingAdd.set(q.name, q);
@@ -346,17 +343,17 @@ export class Session {
     return this.addQuestions([question]);
   }
 
-  /** Remove questions by name. With server deltas the removal goes out this
-   * tick; without, it waits for the next add or REMOVE_DELAY_MS (3 s), so it
-   * costs no re-latch of its own. Resolves at the first wave of a revision
-   * without them. */
+  /** Remove questions by name. A server that takes changes into the running
+   * turn gets the removal this tick; else it waits for the next add or
+   * REMOVE_DELAY_MS (3 s), so it costs no re-latch of its own. Resolves at the
+   * first wave of a revision without them. */
   removeQuestions(names: string[]): Promise<Latch> {
     for (const name of names) {
       this.pendingRemove.add(name);
       this.pendingAdd.delete(name);
     }
     const latch = this.waitRevision();
-    if (this.deltaCapable || this.pendingAdd.size > 0) this.queueFlush();
+    if (this.liveQuestions || this.pendingAdd.size > 0) this.queueFlush();
     else this.removeTimer ??= setTimeout(() => this.flushQuestions(true), REMOVE_DELAY_MS);
     return latch;
   }
@@ -382,7 +379,7 @@ export class Session {
   /** Apply this tick's adds (and removals, when they may go now) as one revision. */
   private flushQuestions(removeNow: boolean): void {
     this.flushQueued = false;
-    const removing = removeNow || this.deltaCapable || this.pendingAdd.size > 0;
+    const removing = removeNow || this.liveQuestions || this.pendingAdd.size > 0;
     const add = [...this.pendingAdd.values()].filter((q) => !this.sameQuestion(q));
     this.pendingAdd.clear();
     const remove = removing ? this.takeRemovals() : [];
@@ -394,7 +391,7 @@ export class Session {
     this.touch();
     for (const q of add) this.addQuestionRaw(q);
     this.registry = this.registry.filter((q) => !remove.includes(q.name));
-    this.pushRevision({ add, remove });
+    this.pushRevision();
   }
 
   /** The pending removals of registered questions, taken (the lazy-removal timer cancelled). */
@@ -413,24 +410,19 @@ export class Session {
     return envelope(old) === envelope(q);
   }
 
-  /** Send the registry as the next revision: a delta when the server takes
-   * one, else a barge-in and the whole set (a live cadence turn never ends
-   * on its own, and an envelope sent mid-response wedges the lane). */
-  private pushRevision(delta: { add: Question[]; remove: string[] } | null): void {
+  /** Send the registry as the next revision: into the running turn when the
+   * server takes it there, else a barge-in and a new turn (a live cadence
+   * turn never ends on its own, and an envelope sent mid-response wedges the
+   * lane). An empty set always barges in: no turn runs without questions. */
+  private pushRevision(): void {
     if (!this.wire) {
       // No wire: the next dial sends the whole set as a new revision.
       this.settleLatches(this.qrev.rev + 1);
       return;
     }
-    const rev = this.qrev.commit(this.registry);
-    this.settleLatches(rev);
-    if (delta && this.deltaCapable) {
-      this.sendJson({
-        type: "session.questions.update",
-        rev,
-        add: instructionsEnvelope(delta.add, this.hz).questions,
-        remove: delta.remove,
-      });
+    this.settleLatches(this.qrev.commit(this.registry));
+    if (this.liveQuestions && this.registry.length > 0) {
+      this.sendJson({ type: "session.update", session: { params: { questions: this.instructions() } } });
       return;
     }
     this.bargeIn();
@@ -591,15 +583,21 @@ export class Session {
     this.wire?.sendJson(obj);
   }
 
-  /** The whole set. A server that takes deltas also gets the revision it starts (protocol §2.1). */
+  /** The whole set. A server whose running turn takes question changes also gets its revision (protocol §2.1). */
+  private instructions(): string {
+    return JSON.stringify({
+      ...instructionsEnvelope(this.registry, this.hz),
+      ...(this.liveQuestions ? { rev: this.qrev.rev } : {}),
+    });
+  }
+
   private sendSessionUpdate(): void {
     this.sendJson({
       type: "session.update",
-      ...(this.deltaCapable ? { rev: this.qrev.rev } : {}),
       session: {
         model: this.model,
         modalities: ["text"],
-        instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        instructions: this.instructions(),
         ...(this.params !== undefined ? { params: this.params } : {}),
       },
     });
@@ -625,7 +623,7 @@ export class Session {
     this.sendJson({
       type: "response.create",
       response: {
-        instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        instructions: this.instructions(),
         max_output_tokens: TURN_TOKEN_BUDGET,
       },
     });
@@ -725,9 +723,9 @@ export class Session {
     this.streamsEnded = false;
     this.wedgeRefusals = 0;
     this.mutedKeepalive.clear(); // new connection: the adapter may speak them now
-    // A fresh server session: it advertises deltas anew, gets the whole set,
-    // and no wave of an older revision can still arrive.
-    this.deltaCapable = false;
+    // A fresh server session: it says anew what its running turn takes, gets
+    // the whole set, and no wave of an older revision can still arrive.
+    this.liveQuestions = false;
     this.liveText = false;
     this.assembly.audio.rev = undefined;
     this.assembly.visual.rev = undefined;
@@ -926,14 +924,14 @@ export class Session {
     return false;
   }
 
-  /** A server that applies question deltas, or whose running turn reads typed
+  /** A server whose running turn takes a question change, or reads typed
    * text, says so in its session info (protocol §2.1, §5.3). */
   private readCapabilities(msg: Record<string, unknown>): void {
     const session = msg.session;
-    const caps = session && typeof session === "object" && "capabilities" in session ? session.capabilities : msg.capabilities;
-    if (Array.isArray(caps)) this.deltaCapable = caps.includes(DELTA_CAPABILITY);
     const inputs = session && typeof session === "object" ? (session as Record<string, unknown>).input_modalities : undefined;
-    if (Array.isArray(inputs)) this.liveText = inputs.includes("text");
+    if (!Array.isArray(inputs)) return;
+    this.liveQuestions = inputs.includes("questions");
+    this.liveText = inputs.includes("text");
   }
 
   /** Wave-assembly debugging, same opt-in as the wire frame log. */
@@ -984,10 +982,6 @@ export class Session {
       return true;
     }
     if (code === "response_in_progress") return this.onResponseInProgress();
-    if (code === "question_invalid") {
-      this.onQuestionInvalid(msg, err);
-      return false;
-    }
     // mid-turn failure: end the turn; the run loop re-opens.
     console.error(`[sense] lane error: ${JSON.stringify(msg.error)}`);
     this.turnOpen = false;
@@ -996,12 +990,13 @@ export class Session {
 
   /** The server refused a question revision: it keeps the previous one, so
    * the registry rolls back to it and the revision's latches reject. */
-  private onQuestionInvalid(msg: Record<string, unknown>, err: Record<string, unknown> | undefined): void {
-    const rev = typeof err?.rev === "number" ? err.rev : typeof msg.rev === "number" ? msg.rev : this.qrev.rev;
-    const message = typeof err?.message === "string" ? err.message : `question revision ${rev} refused`;
+  private onQuestionsRefused(rev: number, ev: Record<string, unknown>): void {
+    this.stats.errors++;
+    const message = typeof ev.error === "string" ? ev.error : `question revision ${rev} refused`;
     const kept = this.qrev.refuse(rev, new ProtocolError("question_invalid", message));
     if (kept) this.registry = kept.slice();
     console.error(`[sense] question revision ${rev} refused: ${message}`);
+    this.emit({ type: "error", code: "question_invalid", message, raw: ev });
   }
 
   /** The server refused a `response.create`: a response is still running
@@ -1102,26 +1097,33 @@ export class Session {
       this.flushAccumulator(rev, visual);
       return;
     }
+    if (ev.event === "sense.questions") {
+      this.onQuestionsRefused(rev ?? this.qrev.rev, ev);
+      return;
+    }
     const qid = String(ev.id ?? ev.question ?? "");
     if (qid) this.assemble(qid, ev, rev, visual);
   }
 
-  /** Adds one decision line to its wave; a visual wave is delivered the moment it answers every video question. */
+  /** Adds one decision line to its wave. A repeated question, or another revision's line, starts the next wave. */
   private assemble(qid: string, ev: Record<string, unknown>, rev: number | undefined, visual: boolean): void {
     const a = this.assembly[visual ? "visual" : "audio"];
-    if (a.answers.has(qid)) this.flushAccumulator(undefined, visual);
+    if (a.answers.has(qid) || a.rev !== rev) this.flushAccumulator(undefined, visual);
     a.answers.set(qid, ev);
-    a.rev ??= rev;
+    a.rev = rev;
     a.tMs = mediaTime(ev) ?? a.tMs;
     this.stats.decisions++;
-    if (visual) this.flushCompleteVisual();
+    this.flushComplete(visual);
   }
 
-  /** Deliver the visual wave once it answers every video question of the current set. */
-  private flushCompleteVisual(): void {
-    const answers = this.assembly.visual.answers;
-    const video = waveSets(this.qrev.current, true)[0]!;
-    if (video.length === answers.size && video.every((q) => answers.has(q.name))) this.flushAccumulator(undefined, true);
+  /** Deliver a wave the moment it answers its whole set. An untagged audio wave ends only at the
+   * next one's first line: a server that sends no `rev` may answer the video questions on it too. */
+  private flushComplete(visual: boolean): void {
+    const { answers, rev } = this.assembly[visual ? "visual" : "audio"];
+    const sent = this.qrev.sent(rev) ?? (visual ? this.qrev.current : undefined);
+    if (sent === undefined) return;
+    const due = waveSets(sent, visual).at(-1)!;
+    if (due.length === answers.size && due.every((q) => answers.has(q.name))) this.flushAccumulator(undefined, visual);
   }
 
   /** Decode and deliver the accumulated wave; `boundaryRev` is the revision its `sense.wave` boundary carried. */

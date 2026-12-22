@@ -1,4 +1,4 @@
-"""Live acceptance check for question deltas (protocol §2.1). Sends media to
+"""Live acceptance check for question changes (protocol §2.1). Sends media to
 Sense and incurs charges: run it only on purpose, with URUN_API_KEY set.
 
     uv run --project python python conformance/live/relatch.py [--out relatch.jsonl]
@@ -15,8 +15,9 @@ measures:
   it, which for an add is the new question's first-answer latency.
 
 It prints p50 and p95 per phase (speech, silence) and change (add, remove).
-A server with the ``questions.delta`` capability applies changes without a
-cancel; without it, every change is a full re-latch, and the numbers show it.
+A server that lists ``"questions"`` in ``input_modalities`` applies changes
+without a cancel; otherwise every change is a full re-latch, and the numbers
+show it.
 """
 
 import argparse
