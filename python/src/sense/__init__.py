@@ -17,6 +17,7 @@ from ._core import (
     Context,
     Latch,
     OutOfCreditsError,
+    PointAnswer,
     Predicate,
     ProtocolError,
     Question,
@@ -115,6 +116,7 @@ __all__ = [
     "MachineOptions",
     "OutOfCreditsError",
     "Outcome",
+    "PointAnswer",
     "Predicate",
     "ProtocolError",
     "Question",
@@ -230,6 +232,11 @@ class Sense:
         return self._s()._register(
             Question(name=name, kind=QuestionKind.SCORE, instructions=instructions, criteria=criteria, modality=modality)
         )
+
+    def point(self, name: str, *, instructions: str) -> Question:
+        """Where on the newest video frame is the thing ``instructions``
+        names? :meth:`Session.point_at` names another (protocol §6.6)."""
+        return self._s()._register(Question(name=name, kind=QuestionKind.POINT, instructions=instructions))
 
     def when(
         self, pred: Predicate, handler: Callable | None = None, *, source: str | None = None

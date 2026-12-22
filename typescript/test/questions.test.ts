@@ -264,6 +264,57 @@ describe("video questions (modality video, protocol §6.5)", () => {
   });
 });
 
+describe("point questions (protocol §6.6)", () => {
+  const answer = (target: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    event: "sense.decision", id: "where", t_ms: 0, wave: "point", choice: null, probabilities: {}, confidence: 0.8,
+    type: "point", point: [0.25, 0.5], bbox: [0.2, 0.4, 0.3, 0.6], visible: 0.9, instructions: target, media_ref: "ab12", ...extra,
+  });
+
+  async function openPointing(): Promise<{ s: Session; w: FakeWire; waves: Wave[]; first: Record<string, unknown> }> {
+    const w = new FakeWire();
+    const where = new Question({ name: "where", kind: "point", instructions: "Click Save" });
+    const s = new Session({ apiKey: "k", questions: [noul("said"), where], wireFactory: () => Promise.resolve(w as never) });
+    await s.connect();
+    const first = w.sent.find((m) => m.type === "session.update")!;
+    const waves: Wave[] = [];
+    s.context.onWave((ctx) => waves.push(ctx.latest()!));
+    return { s, w, waves, first };
+  }
+  const emit = (w: FakeWire, line: unknown): void => w.emit({ type: "response.output_text.delta", delta: `${JSON.stringify(line)}\n` });
+
+  test("each point answer is delivered at once, and audio waves answer the other questions", async () => {
+    const { s, w, waves, first } = await openPointing();
+    const questions = JSON.parse(String((first.session as Record<string, unknown>).instructions)).questions;
+    expect(questions.where).toEqual({ type: "point", instructions: "Click Save" });
+    const said = { event: "sense.decision", id: "said", t_ms: 0, choice: true, probabilities: { true: 0.9, false: 0.1 }, confidence: 0.9 };
+    emit(w, said);
+    emit(w, answer("Click Save"));
+    emit(w, answer("Click Cancel", { visible: null }));
+    emit(w, said);
+    expect(waves.map((x) => x.questionIds())).toEqual([["where"], ["where"], ["said"]]);
+    expect(waves[0]!.result("where").point).toEqual({ x: 0.25, y: 0.5, bbox: [0.2, 0.4, 0.3, 0.6], visible: 0.9, target: "Click Save", frame: "ab12" });
+    expect(waves[1]!.result("where").point).toMatchObject({ target: "Click Cancel", visible: null });
+    expect(s.stats.protocolErrors).toBe(0);
+    // A failed point question is an error, never a point.
+    emit(w, { event: "sense.decision", id: "where", wave: "point", choice: null, probabilities: {}, confidence: null, skipped: true });
+    expect(waves.length).toBe(3);
+    expect(s.stats.protocolErrors).toBe(1);
+    await s.close();
+  });
+
+  test("pointAt sends one control line into the running turn, and nothing when it is not read there", async () => {
+    const { s, w } = await openPointing();
+    expect(s.pointAt("Click Cancel")).toBe(false);
+    w.emit({ type: "session.created", session: { input_modalities: ["text", "audio"] } });
+    w.sent = [];
+    expect(s.pointAt(" Click\n Cancel ")).toBe(true);
+    expect(w.sent).toEqual([
+      { type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text: "[point] Click Cancel" }] } },
+    ]);
+    await s.close();
+  });
+});
+
 describe("session params (protocol §2)", () => {
   async function firstUpdate(params?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const w = new FakeWire();

@@ -84,6 +84,7 @@ Python's `session.set_questions(questions)` (call it from async code) and TypeSc
 | `noul` | `type`, `instructions`, and optional `criteria` (`{"true": …, "false": …}` descriptions) | Boolean decision with P(true) |
 | `choice` | `type`, `instructions`, and `criteria`, a name → description map | One option and its probability distribution |
 | `score` | `type`, `instructions`, and `criteria`, an ordered array of 2–10 level descriptions (low end first) | Distribution over level indices and an expected ordinal value |
+| `point` | `type` and `instructions`, what to point at | A place on the newest video frame (§6.6) |
 
 Criteria carry a description for every entry, Jev-style:
 
@@ -293,6 +294,22 @@ A server that splits by modality answers the questions registered with `"modalit
 With `session.params.visual_frames` = N (§2), the visual waves see only the last N *changed* frames, as stills, with no video history, and they run on every wave at the session's cadence, so video questions keep answering while the screen is still. Without it, a visual wave runs once per new frame, over the server's default video history.
 
 Both SDKs assemble visual records apart from audio records, and deliver a visual wave as soon as it answers every video question, since the next one may not come until the screen changes. A wave delivered this way carries only its own set: read a question only when the wave has it (`wave.has(...)` / `name in wave`). A `when` predicate that reads a question the wave lacks is not evaluated on that wave, so its edge state carries over to the next wave of the predicate's own set. A server that does not split answers every question, video ones included, on each audio-cadence wave; both SDKs decode those waves against the whole set.
+
+### 6.6 Point questions and point waves
+
+A `point` question asks where on the screen something is: `{"type": "point", "instructions": "Click the Save button"}`. The server answers every point question on a **point wave** (`"wave": "point"`) as soon as a changed video frame (§5.2) or a new target arrives, not on the audio cadence:
+
+```json
+{"event":"sense.decision","id":"where","wave":"point","type":"point","point":[0.25,0.5],"bbox":[0.2,0.4,0.3,0.6],"confidence":0.8,"visible":0.9,"instructions":"Click the Save button","media_ref":"<sha1 of the frame>"}
+```
+
+- `point` is `[x, y]` and `bbox` is `[left, top, right, bottom]`, as fractions of the frame from its top left. The model reads a 16:9 still, so on a frame of another shape a coordinate can fall just outside 0 to 1.
+- `visible` is the probability that the target is on the screen, or `null` when the server does not score it.
+- `instructions` is the target this answers. `media_ref` is the frame it answers: the SHA-1, in lowercase hex, of the JPEG bytes as sent. Match both before acting on a point, since an answer for the previous target or frame can still be on its way.
+
+To point at something else, send a user `input_text` item (§5.3) that reads `[point] <instruction>`. It replaces the target of every point question until the next such line, it is answered at once on the newest frame (again, when the target is the same), and it never joins the text the other questions read. Both SDKs send it with `session.pointAt(...)` / `session.point_at(...)`, which returns false and sends nothing when the running turn does not read typed text. Send frames at 1280x720, the size the server points on.
+
+Point waves assemble and are delivered like visual waves, each with only its own set. A result's `point` holds the answer: `x`, `y`, `bbox`, `visible`, `target` (`instructions`) and `frame` (`media_ref`); its `value` and `p` are the confidence.
 
 ## 7. Errors
 

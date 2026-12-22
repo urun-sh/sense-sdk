@@ -7,7 +7,7 @@
 import { opsFor } from "./predicate.ts";
 import type { Predicate } from "./predicate.ts";
 
-export type QuestionKind = "noul" | "choice" | "score" | "text";
+export type QuestionKind = "noul" | "choice" | "score" | "text" | "point";
 
 /** noul criteria: an optional {true, false} description pair. */
 export interface NoulCriteria {
@@ -45,7 +45,7 @@ function parseCriteria(
   name: string,
   criteria: QuestionInit["criteria"],
 ): { options?: string[]; levels?: string[]; descriptions?: Record<string, string> } {
-  if (kind === "text") return {};
+  if (kind === "text" || kind === "point") return {};
   if (kind === "score") return scoreCriteria(name, criteria);
   if (kind === "noul") return noulCriteria(name, criteria);
   return choiceCriteria(name, criteria);
