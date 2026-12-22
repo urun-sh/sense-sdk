@@ -949,6 +949,8 @@ class QuestionRevisions:
         self._revs = [_Revision(0, list(questions), 0.0)]
         self._waiters: list[tuple[int, asyncio.Future[Latch]]] = []
         self._answered_rev = -1
+        #: The last number given out; a refused one stays used.
+        self._last_rev = 0
 
     @property
     def rev(self) -> int:
@@ -967,15 +969,19 @@ class QuestionRevisions:
 
     def commit(self, questions: Iterable[Question], now: float | None = None) -> int:
         """A new revision went out: older ones stay decodable until a wave of this one arrives."""
-        rev = self.rev + 1
-        self._revs.append(_Revision(rev, list(questions), time.monotonic() * 1000 if now is None else now))
-        return rev
+        self._last_rev += 1
+        self._revs.append(_Revision(self._last_rev, list(questions), time.monotonic() * 1000 if now is None else now))
+        return self._last_rev
+
+    def sent(self, rev: int | None) -> list[Question] | None:
+        """The questions of revision ``rev``, while a wave of it can still arrive."""
+        return next((r.questions for r in self._revs if r.rev == rev), None)
 
     def reset(self, questions: Iterable[Question], now: float | None = None) -> int:
         """A fresh wire got the whole set: nothing older can still arrive."""
-        rev = self.rev + 1
-        self._revs = [_Revision(rev, list(questions), time.monotonic() * 1000 if now is None else now)]
-        return rev
+        self._last_rev += 1
+        self._revs = [_Revision(self._last_rev, list(questions), time.monotonic() * 1000 if now is None else now)]
+        return self._last_rev
 
     def latch(self, rev: int) -> asyncio.Future[Latch]:
         """Resolves at the first wave of revision ``rev`` or later. Needs a running loop."""
@@ -1031,9 +1037,10 @@ class QuestionRevisions:
         self._waiters = keep
 
     def refuse(self, rev: int, err: Exception) -> list[Question] | None:
-        """The server refused revision ``rev`` (``question_invalid``): it keeps
-        the previous one. Returns the questions now current, or None if ``rev``
-        is unknown."""
+        """The server refused revision ``rev``: it keeps the previous one.
+        Returns the questions now current, or None if ``rev`` is unknown. The
+        number is never used again, so a server can tell the next set from the
+        refused one."""
         if not any(r.rev == rev for r in self._revs):
             return None
         self._revs = [r for r in self._revs if r.rev != rev]
@@ -1062,11 +1069,12 @@ def _rev_of(ev: Mapping[str, Any]) -> int | None:
 class WaveAssembler:
     """Accumulates ``sense.decision`` lines into complete waves.
 
-    A line for a qid already in the accumulator ends the previous wave; a
-    ``sense.wave`` boundary line flushes explicitly; turn end flushes. Visual
-    and point wave lines (``"wave": "visual"`` / ``"point"``, protocol §6.5,
-    §6.6) assemble apart and flush the moment they answer every question of
-    their set. Each wave decodes against the question-set revision it answers
+    A line for a qid already in the accumulator, or of another revision, ends
+    the previous wave; a ``sense.wave`` boundary line flushes explicitly; turn
+    end flushes. Visual and point wave lines (``"wave": "visual"`` /
+    ``"point"``, protocol §6.5, §6.6) assemble apart. Those waves, and any wave
+    tagged with its ``rev``, flush the moment they answer their whole set. Each
+    wave decodes against the question-set revision it answers
     (:class:`QuestionRevisions`); an incomplete wave raises
     :class:`ProtocolError` (never silently defaulted).
     """
@@ -1075,6 +1083,8 @@ class WaveAssembler:
         self.revisions = questions if isinstance(questions, QuestionRevisions) else QuestionRevisions(questions)
         self.next_wave_id = wave_id_start
         self.on_decision: Callable[[], None] | None = None
+        #: Called with the revision and the reason when the server refuses a question change (protocol §2.1).
+        self.on_refused: Callable[[int | None, str | None], None] | None = None
         #: The waves being assembled, by kind.
         self._acc: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in WAVE_KINDS}
         #: The ``rev`` tag of each wave being assembled, when the server sends one.
@@ -1095,6 +1105,10 @@ class WaveAssembler:
 
     def feed_event(self, ev: Mapping[str, Any]) -> Wave | None:
         name = ev.get("event")
+        if name == "sense.questions":
+            if self.on_refused is not None:
+                self.on_refused(_rev_of(ev), ev.get("error"))
+            return None
         tag = ev.get("wave")
         kind = tag if tag in ("visual", "point") else "audio"
         if name == "sense.wave":
@@ -1112,26 +1126,29 @@ class WaveAssembler:
         if not qid:
             return None
         qid = str(qid)
-        acc = self._acc[kind]
+        rev = _rev_of(ev)
         flushed = None
-        if qid in acc:
-            flushed = self.flush(kind=kind)  # repeat qid => previous wave ended
-            acc = self._acc[kind]
-        acc[qid] = dict(ev)
-        if self._acc_rev[kind] is None:
-            self._acc_rev[kind] = _rev_of(ev)
+        if qid in self._acc[kind] or self._acc_rev[kind] != rev:
+            # A repeated qid, or another revision's line: the previous wave ended.
+            flushed = self.flush(kind=kind)
+        self._acc[kind][qid] = dict(ev)
+        self._acc_rev[kind] = rev
         if self.on_decision is not None:
             self.on_decision()
-        if kind != "audio" and flushed is None:
-            return self._flush_complete(kind)
-        return flushed
+        return self._flush_complete(kind) if flushed is None else flushed
 
     def _flush_complete(self, kind: str) -> Wave | None:
-        """The next visual or point wave comes only with the next new frame or
-        target: deliver this one the moment it answers every question of its set."""
+        """Deliver a wave the moment it answers its whole set. An untagged audio
+        wave ends only at the next one's first line: a server that sends no
+        ``rev`` may answer the video questions on it too."""
         acc = self._acc[kind]
-        wanted = wave_sets(self.revisions.current, kind)[0]
-        return self.flush(kind=kind) if len(wanted) == len(acc) and all(q.name in acc for q in wanted) else None
+        sent = self.revisions.sent(self._acc_rev[kind])
+        if sent is None:
+            if kind == "audio":
+                return None
+            sent = self.revisions.current
+        due = wave_sets(sent, kind)[-1]
+        return self.flush(kind=kind) if len(due) == len(acc) and all(q.name in acc for q in due) else None
 
     def flush(self, boundary_rev: int | None = None, kind: str = "audio") -> Wave | None:
         """Flush one accumulator as a wave (its :data:`WAVE_KINDS` kind);

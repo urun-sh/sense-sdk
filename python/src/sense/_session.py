@@ -128,9 +128,7 @@ _RESPONSE_TERMINALS = frozenset({
 _UNKNOWN_EVENT_RE = re.compile(r"event type\s+(\S+)\s+is not supported")
 #: Session info events that may carry the server's capabilities.
 _SESSION_INFO = frozenset({"session.created", "session.updated"})
-#: The capability of a server that applies ``session.questions.update`` without a cancel (protocol §2.1).
-DELTA_CAPABILITY = "questions.delta"
-#: Without server deltas, a removal waits this long for an add to ride along with (one re-latch, not two).
+#: Without live question changes, a removal waits this long for an add to ride along with (one re-latch, not two).
 REMOVE_DELAY_S = 3.0
 
 __all__ = ["AttachHandle", "Session", "SessionStats"]
@@ -271,8 +269,8 @@ class Session:
         self._pending_latches: list[Callable[[int], None]] = []
         self._flush_queued = False
         self._remove_timer: asyncio.TimerHandle | None = None
-        #: The server applies ``session.questions.update`` without a cancel.
-        self._delta_capable = False
+        #: The running turn takes a question change without a cancel (protocol §2.1).
+        self._live_questions = False
         #: The running turn accepts typed ``input_text`` items without a reopen.
         self._live_text = False
         self._closed = False
@@ -337,23 +335,24 @@ class Session:
         return q
 
     def set_questions(self, questions: Iterable[Question]) -> None:
-        """Replace the whole question registry (adds, edits AND removals) and
-        re-latch the schema: barges in and re-sends ``session.update`` so the
-        next turn uses the new envelope (TS parity). Call from async code
-        (inside the run loop or before ``run()`` with a running loop)."""
+        """Replace the whole question registry (adds, edits AND removals). A
+        server that takes question changes into its running turn (protocol
+        §2.1) answers the old set until the wave that answers the new one. Any
+        other server reads questions only at a turn open, so there this barges
+        in and re-latches: no waves until the reopened turn answers. Call from
+        async code (inside the run loop or before ``run()`` with a running loop)."""
         self.questions = []
         for q in questions:
             self._register(q)
         self._pending_add.clear()
         self._pending_remove.clear()
-        self._push_revision(None)
+        self._push_revision()
 
     def add_questions(self, questions: Iterable[Question]) -> asyncio.Future[Latch]:
         """Add (or replace, by name) questions without dropping the others.
-        Every add and remove made in one loop tick goes out as one revision:
-        with server deltas as ``session.questions.update`` (no cancel), else
-        as the same re-latch as :meth:`set_questions`. The future resolves at
-        the first wave that answers the revision carrying them (``ms``: the
+        Every add and remove made in one loop tick goes out as one revision,
+        the way :meth:`set_questions` sends it. The future resolves at the
+        first wave that answers the revision carrying them (``ms``: the
         re-latch cost) and fails if the server refuses it
         (``question_invalid``) or the session closes. Needs a running loop."""
         for q in questions:
@@ -367,15 +366,15 @@ class Session:
         return self.add_questions([question])
 
     def remove_questions(self, names: Iterable[str]) -> asyncio.Future[Latch]:
-        """Remove questions by name. With server deltas the removal goes out
-        this tick; without, it waits for the next add or ``REMOVE_DELAY_S``
-        (3 s), so it costs no re-latch of its own. Resolves at the first wave
-        of a revision without them."""
+        """Remove questions by name. A server that takes changes into the
+        running turn gets the removal this tick; else it waits for the next
+        add or ``REMOVE_DELAY_S`` (3 s), so it costs no re-latch of its own.
+        Resolves at the first wave of a revision without them."""
         for name in names:
             self._pending_remove[name] = None
             self._pending_add.pop(name, None)
         latch = self._wait_revision()
-        if self._delta_capable or self._pending_add:
+        if self._live_questions or self._pending_add:
             self._queue_flush()
         elif self._remove_timer is None:
             self._remove_timer = asyncio.get_running_loop().call_later(
@@ -425,7 +424,7 @@ class Session:
     def _flush_questions(self, remove_now: bool) -> None:
         """Apply this tick's adds (and removals, when they may go now) as one revision."""
         self._flush_queued = False
-        removing = remove_now or self._delta_capable or bool(self._pending_add)
+        removing = remove_now or self._live_questions or bool(self._pending_add)
         add = [q for q in self._pending_add.values() if not self._same_question(q)]
         self._pending_add.clear()
         remove = self._take_removals() if removing else []
@@ -438,7 +437,7 @@ class Session:
         for q in add:
             self._register(q)
         self.questions = [q for q in self.questions if q.name not in remove]
-        self._push_revision((add, remove))
+        self._push_revision()
 
     def _take_removals(self) -> list[str]:
         """The pending removals of registered questions, taken (the lazy-removal timer cancelled)."""
@@ -454,11 +453,12 @@ class Session:
         old = next((x for x in self.questions if x.name == q.name), None)
         return old is not None and old.to_envelope() == q.to_envelope()
 
-    def _push_revision(self, delta: tuple[list[Question], list[str]] | None) -> None:
-        """Send the registry as the next revision: a delta when the server
-        takes one, else a barge-in and the whole set (a live cadence turn
-        never ends on its own, and an envelope sent mid-response wedges the
-        lane)."""
+    def _push_revision(self) -> None:
+        """Send the registry as the next revision: into the running turn when
+        the server takes it there, else a barge-in and a new turn (a live
+        cadence turn never ends on its own, and an envelope sent mid-response
+        wedges the lane). An empty set always barges in: no turn runs without
+        questions."""
         wire = self._wire
         if wire is None or self._closed or wire.closed:
             # No wire: the next dial sends the whole set as a new revision.
@@ -467,17 +467,10 @@ class Session:
         loop = self._loop
         if loop is None or not loop.is_running():
             raise RuntimeError("changing questions on a live session needs a running event loop")
-        rev = self._qrev.commit(self.questions)
-        self._settle_latches(rev)
-        if delta is not None and self._delta_capable:
-            add, remove = delta
-            update = {
-                "type": "session.questions.update",
-                "rev": rev,
-                "add": {q.name: q.to_envelope() for q in add},
-                "remove": remove,
-            }
-            loop.create_task(self._send(wire, update))
+        self._settle_latches(self._qrev.commit(self.questions))
+        if self._live_questions and self.questions:
+            params = {"questions": json.dumps(self._envelope())}
+            loop.create_task(self._send(wire, {"type": "session.update", "session": {"params": params}}))
             return
         self._barge_in()
         loop.create_task(self._send(wire, self._session_update()))
@@ -488,21 +481,21 @@ class Session:
             assign(rev)
 
     def _session_update(self) -> dict:
-        """The whole set. A server that takes deltas also gets the revision it starts (protocol §2.1)."""
-        update: dict[str, Any] = {"type": "session.update"}
-        if self._delta_capable:
-            update["rev"] = self._qrev.rev
-        update["session"] = {
+        session: dict[str, Any] = {
             "model": self.model,
             "modalities": ["text"],
             "instructions": json.dumps(self._envelope()),
         }
         if self.params is not None:
-            update["session"]["params"] = self.params
-        return update
+            session["params"] = self.params
+        return {"type": "session.update", "session": session}
 
     def _envelope(self) -> dict:
-        return {"questions": {q.name: q.to_envelope() for q in self.questions}, "hz": self.hz}
+        """The whole set. A server whose running turn takes question changes also gets its revision (protocol §2.1)."""
+        envelope: dict[str, Any] = {"questions": {q.name: q.to_envelope() for q in self.questions}, "hz": self.hz}
+        if self._live_questions:
+            envelope["rev"] = self._qrev.rev
+        return envelope
 
     # -- lane state ----------------------------------------------------------
 
@@ -1200,14 +1193,15 @@ class Session:
         self._muted_keepalive.clear()  # new connection: the adapter may speak them now
         self._wake_up()  # the sender may hold queued audio
         try:
-            # A fresh server session: it advertises deltas anew, gets the whole
-            # set as a new revision, and no wave of an older one can still arrive.
-            self._delta_capable = False
+            # A fresh server session: it says anew what its running turn takes, gets the
+            # whole set as a new revision, and no wave of an older one can still arrive.
+            self._live_questions = False
             self._live_text = False
             self._qrev.reset(self.questions)
             await self._hello(wire)
             asm = WaveAssembler(self._qrev)
             asm.on_decision = self._count_decision
+            asm.on_refused = self._on_questions_refused
             self._line_buf = ""
             async for wave in self._run_wire_loop(asm, wire):
                 self._queue_wave(wave)
@@ -1318,8 +1312,7 @@ class Session:
                 yield wave
             self._turn_open = False
         elif kind == "error":
-            if not self._on_question_invalid(data):
-                await self._handle_wire_error(asm, data, wire)
+            await self._handle_wire_error(asm, data, wire)
         elif kind == "session.queued":
             # The WS lane's queue status (a QUIC/WebRTC dial reports its 202s
             # through _call_queued): the app sees where the dial stands.
@@ -1329,30 +1322,23 @@ class Session:
         # everything else (response.created, ...) is ignored
 
     def _read_capabilities(self, data: dict) -> None:
-        """Read server capabilities for question deltas and live typed text."""
+        """Read what the server's running turn takes: question changes and typed text."""
         session = data.get("session")
-        caps = session.get("capabilities") if isinstance(session, dict) and "capabilities" in session else data.get("capabilities")
-        if isinstance(caps, list):
-            self._delta_capable = DELTA_CAPABILITY in caps
         inputs = session.get("input_modalities") if isinstance(session, dict) else None
         if isinstance(inputs, list):
+            self._live_questions = "questions" in inputs
             self._live_text = "text" in inputs
 
-    def _on_question_invalid(self, data: dict) -> bool:
+    def _on_questions_refused(self, rev: int | None, message: str | None) -> None:
         """The server refused a question revision: it keeps the previous one,
-        so the registry rolls back to it and the revision's latches fail.
-        Returns False for any other error."""
-        err = data.get("error")
-        if not isinstance(err, dict) or err.get("code") != "question_invalid":
-            return False
+        so the registry rolls back to it and the revision's latches fail."""
         self.stats.errors += 1
-        rev = next((r for r in (err.get("rev"), data.get("rev")) if isinstance(r, int)), self._qrev.rev)
-        message = err.get("message") if isinstance(err.get("message"), str) else f"question revision {rev} refused"
+        rev = self._qrev.rev if rev is None else rev
+        message = message or f"question revision {rev} refused"
         kept = self._qrev.refuse(rev, ProtocolError(f"question_invalid: {message}"))
         if kept is not None:
             self.questions = list(kept)
         log.error("[sense] question revision %s refused: %s", rev, message)
-        return True
 
     async def _complete_turn(self, asm: WaveAssembler) -> AsyncIterator[Wave]:
         """Flush any pending decision line, then every wave the assembler still holds."""
