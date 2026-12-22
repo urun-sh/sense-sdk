@@ -75,7 +75,7 @@ Decoded, the instructions envelope has this shape — each question is exactly J
 
 `hz` is the requested number of waves per second; the SDK default (and the maximum it accepts) is 12.5. The SDK resends the current question envelope in `response.create.response.instructions` when opening a turn. Changing a local question object does not update an already-running response.
 
-Python's `session.set_questions(questions)` replaces its registry, barges in, and re-sends `session.update` so the next turn uses the new schema (call it from async code). TypeScript's `Session.setQuestions()` does the same. To add or remove questions while keeping the others answering, use the revision deltas in §2.1.
+Python's `session.set_questions(questions)` (call it from async code) and TypeScript's `Session.setQuestions()` replace the registry on a live session. A server that takes question changes into its running response keeps answering the old set until the new one answers; with any other server the SDK barges in and re-sends `session.update`, so the next turn uses the new schema (§2.1).
 
 ### Question kinds
 
@@ -84,6 +84,7 @@ Python's `session.set_questions(questions)` replaces its registry, barges in, an
 | `noul` | `type`, `instructions`, and optional `criteria` (`{"true": …, "false": …}` descriptions) | Boolean decision with P(true) |
 | `choice` | `type`, `instructions`, and `criteria`, a name → description map | One option and its probability distribution |
 | `score` | `type`, `instructions`, and `criteria`, an ordered array of 2–10 level descriptions (low end first) | Distribution over level indices and an expected ordinal value |
+| `point` | `type` and `instructions`, what to point at | A place on the newest video frame (§6.6) |
 
 Criteria carry a description for every entry, Jev-style:
 
@@ -99,33 +100,35 @@ A question may add `"modality": "video"`: the server answers it from the video s
 
 ### Session.update constraints
 
-The SDK sends `model`, `modalities`, and `instructions`, plus `rev` when the server takes question deltas (§2.1), and `params` when the session was opened with them. Do not assume arbitrary OpenAI session fields or application metadata are forwarded to the model. TypeScript's `setQuestions()` replaces the registry, cancels the active response, and sends an updated registration for the next turn.
+The SDK sends `model`, `modalities`, and `instructions`, and `params` when the session was opened with them. Do not assume arbitrary OpenAI session fields or application metadata are forwarded to the model.
 
 `params` are the model's own session settings (`session.params`). The server validates them against the `realtime_session.params_schema` that the model advertises, and refuses a field that does not validate with an `error` event (`invalid_value`, `param` naming the path), keeping the params already in force. The Sense lane advertises one setting, `visual_frames` (an integer from 1 to 2, §6.5). Both SDKs take them as a session option: TypeScript `new Sense({ params: { visual_frames: 1 } })` or `new Session({ params })`, Python `Sense(params={"visual_frames": 1})` or `Session(params=...)`.
 
-### 2.1 Question-set revisions and deltas
+### 2.1 Question-set revisions
 
-Every question set the SDK sends is a numbered **revision**. The client numbers them, and its numbering is authoritative: a fresh wire's first `session.update` starts a new revision, and each later change adds one. A server that applies question changes without cancelling the running response advertises the `questions.delta` capability in `session.created` or `session.updated` (`session.capabilities`, or a top-level `capabilities` array):
-
-```json
-{"type": "session.created", "session": {"capabilities": ["questions.delta"]}}
-```
-
-With that capability, `session.update` carries the revision it starts (`"rev": 3` beside `session`), and a change goes out as a delta, with no `response.cancel`:
+Every question set the SDK sends is a numbered **revision**. The client numbers them, and its numbering is authoritative: a fresh wire's first `session.update` starts a new revision, each later change takes the next number, and no number is used twice. A server whose running response takes a question change lists `"questions"` in `input_modalities` in its `session.created` / `session.updated` session object:
 
 ```json
-{"type": "session.questions.update", "rev": 4, "add": {"q_more": {"type": "noul", "instructions": "Is there a More button?"}}, "remove": ["q_login"]}
+{"type": "session.created", "session": {"input_modalities": ["audio", "image", "text", "questions"]}}
 ```
 
-`add` is keyed by question name in the instructions envelope's shape (§2); an added name that is already registered replaces it. `remove` lists names. A server that tags its decision records, or the `sense.wave` boundary record, with `rev` names the revision that answer set belongs to (§6.3). A server without the capability gets the same change as a barge-in and a whole new `session.update`, exactly as `set_questions`/`setQuestions` sends it.
+For such a server the instructions envelope in `response.create` carries the revision it starts (`"rev": 3` beside `questions`), and a change goes out as one session setting, with no `response.cancel`:
 
-Both SDKs expose the deltas as `add_questions`/`addQuestions`, `add_question`/`addQuestion`, and `remove_questions`/`removeQuestions`:
+```json
+{"type": "session.update", "session": {"params": {"questions": "{\"questions\":{\"q_more\":{\"type\":\"noul\",\"instructions\":\"Is there a More button?\"}},\"hz\":12.5,\"rev\":4}"}}}
+```
+
+`params.questions` is a string: the whole set in the instructions envelope's shape (§2), with its `rev`. The server answers the old set until the wave that answers the new one, so no wave is dropped, and it keeps the audio history and the state of every question whose registration did not change. It tags each decision record with the `rev` it answers. The running response keeps its cadence: `hz` in a change is not read. A revision no newer than the one being answered changes nothing.
+
+A server that does not list `"questions"` gets the same change as a barge-in and a whole new `session.update`; so does an empty set, since no response runs without questions.
+
+`set_questions`/`setQuestions` replaces the whole set. `add_questions`/`addQuestions`, `add_question`/`addQuestion`, and `remove_questions`/`removeQuestions` change part of it:
 
 - Every add and remove made in one event-loop tick (TypeScript: one microtask) goes out as one revision.
 - Re-adding a question with an identical registration sends nothing.
-- Without the capability, a removal alone waits for the next add or 3 s, so it costs no re-latch of its own; with it, the removal goes out at once.
+- For a server that does not list `"questions"`, a removal alone waits for the next add or 3 s, so it costs no re-latch of its own; otherwise the removal goes out at once.
 - Each call returns a latch (Python: an `asyncio.Future`; TypeScript: a `Promise`) that settles with `{rev, ms}` at the first wave that answers the revision carrying the change; `ms` is the time from sending the revision to that wave. With no wire, the change goes out with the next dial's whole set.
-- The server refuses a revision with an `error` event whose code is `question_invalid` (carrying `rev` in the error or the event). It keeps the previous revision: the SDK rolls its registry back to the newest revision that was not refused, and the refused revision's latches reject with a `question_invalid` protocol error. The session stays open.
+- The server refuses a revision it cannot read with a record in the text stream, `{"event":"sense.questions","rev":4,"error":"…"}`. It keeps the previous revision: the SDK rolls its registry back to the newest revision that was not refused, and the refused revision's latches reject with a `question_invalid` protocol error. The session stays open.
 - `session.answered` lists the questions the last delivered wave answered.
 
 Waves keep decoding during a change: the SDK holds every revision it sent and has not yet seen answered. A wave decodes against the revision its `rev` tag names; untagged (or tagged with a revision the SDK never sent), it decodes against the newest pending revision whose question names equal the wave's answer IDs. Completeness (§6.2) holds per revision: a wave that answers no pending revision completely is a protocol error. Once a wave of a revision arrives, older revisions are discarded.
@@ -229,9 +232,9 @@ SDK text modes are client-side conventions:
 - `replace` replaces the locally retained transcript.
 - `event` supplies one-shot text without adding it to that retained transcript.
 
-TypeScript sends the retained transcript and queued one-shot text when opening a turn. Python queues text items for its outbound sender and also sends its retained transcript when connecting. These modes do not guarantee deletion of conversation items already sent to the server. Text input can drive a turn without audio.
+TypeScript sends the retained transcript and queued one-shot text when opening a turn. Python sends its retained transcript when connecting; attached text is sent immediately when the running turn supports typed input, or queued for the next turn otherwise. These modes do not guarantee deletion of conversation items already sent to the server. Text input can drive a turn without audio.
 
-A server whose running turn reads typed text lists `"text"` in `input_modalities` in its `session.created` / `session.updated` session object. It takes a user `input_text` item sent mid-turn into the turn it is running, from its next waves on, and keeps the item for later turns, so the client needs no `response.cancel` and no new `response.create` to have it read. TypeScript's `session.appendText(text)` sends such an item at once and returns `true` only when the current connection's server lists `"text"`; otherwise it sends nothing and returns `false`, and the caller queues the text (`event` mode) for the next turn. A server that does not list `"text"` reads text items only when a turn opens.
+A server whose running turn reads typed text lists `"text"` in `input_modalities` in its `session.created` / `session.updated` session object. It takes a user `input_text` item sent mid-turn into the turn it is running, from its next waves on, and keeps the item for later turns, so the client needs no `response.cancel` and no new `response.create` to have it read. Both SDKs send such an item at once when the current connection lists `"text"`; otherwise attached text is queued for the next turn.
 
 ## 6. Waves
 
@@ -260,7 +263,8 @@ When decoding does reject an assembled wave, session loops log and count it (`pr
 The common assembly path collects consecutive decisions by question ID:
 
 - Start an empty accumulator for the turn.
-- A decision for an ID already in the accumulator ends the previous group: flush it and begin the next group with the new decision.
+- A decision for an ID already in the accumulator, or tagged with another `rev`, ends the previous group: flush it and begin the next group with the new decision.
+- A group tagged with a `rev` the SDK sent flushes as soon as it answers that revision's whole set, without waiting for the next group.
 - A terminal response event flushes the remaining group.
 - Deliver a flushed wave only if its answer set is complete and valid.
 
@@ -291,6 +295,22 @@ With `session.params.visual_frames` = N (§2), the visual waves see only the las
 
 Both SDKs assemble visual records apart from audio records, and deliver a visual wave as soon as it answers every video question, since the next one may not come until the screen changes. A wave delivered this way carries only its own set: read a question only when the wave has it (`wave.has(...)` / `name in wave`). A `when` predicate that reads a question the wave lacks is not evaluated on that wave, so its edge state carries over to the next wave of the predicate's own set. A server that does not split answers every question, video ones included, on each audio-cadence wave; both SDKs decode those waves against the whole set.
 
+### 6.6 Point questions and point waves
+
+A `point` question asks where on the screen something is: `{"type": "point", "instructions": "Click the Save button"}`. The server answers every point question on a **point wave** (`"wave": "point"`) as soon as a changed video frame (§5.2) or a new target arrives, not on the audio cadence:
+
+```json
+{"event":"sense.decision","id":"where","wave":"point","type":"point","point":[0.25,0.5],"bbox":[0.2,0.4,0.3,0.6],"confidence":0.8,"visible":0.9,"instructions":"Click the Save button","media_ref":"<sha1 of the frame>"}
+```
+
+- `point` is `[x, y]` and `bbox` is `[left, top, right, bottom]`, as fractions of the frame from its top left. The model reads a 16:9 still, so on a frame of another shape a coordinate can fall just outside 0 to 1.
+- `visible` is the probability that the target is on the screen, or `null` when the server does not score it.
+- `instructions` is the target this answers. `media_ref` is the frame it answers: the SHA-1, in lowercase hex, of the JPEG bytes as sent. Match both before acting on a point, since an answer for the previous target or frame can still be on its way.
+
+To point at something else, send a user `input_text` item (§5.3) that reads `[point] <instruction>`. It replaces the target of every point question until the next such line, it is answered at once on the newest frame (again, when the target is the same), and it never joins the text the other questions read. Both SDKs send it with `session.pointAt(...)` / `session.point_at(...)`, which returns false and sends nothing when the running turn does not read typed text. Send frames at 1280x720, the size the server points on.
+
+Point waves assemble and are delivered like visual waves, each with only its own set. A result's `point` holds the answer: `x`, `y`, `bbox`, `visible`, `target` (`instructions`) and `frame` (`media_ref`); its `value` and `p` are the confidence.
+
 ## 7. Errors
 
 | Signal | Meaning | Current SDK handling |
@@ -303,7 +323,7 @@ Both SDKs assemble visual records apart from audio records, and deliver a visual
 | `empty_buffer` | Commit without buffered audio | Nonfatal |
 | `audio_input_transcript_unavailable` | Audio transcript unavailable | Nonfatal |
 | Oversized JPEG / `frame_too_large` | JPEG exceeds the 256,000-byte frame budget | Python push raises `ValueError`; TypeScript push raises `ProtocolError` with code `frame_too_large`. Resize before retrying |
-| `question_invalid` | The server refused a question revision and kept the previous one | Both SDKs roll the registry back and reject that revision's latches (§2.1); the session continues |
+| `sense.questions` record in the text stream | The server refused a question revision and kept the previous one | Both SDKs roll the registry back and reject that revision's latches with `question_invalid` (§2.1); the session continues |
 | Other mid-turn `error` | Response failure | Log/count the error and allow the run loop to reopen a turn |
 
 On any wire death while the session is open, both SDKs keep the registered questions, reset the conversation state, and reconnect fresh (`session_gone`/`1011` immediately; any other close code after a backoff). If the TypeScript reconnect fails terminally — dialing errors that are not transient refusals, or ten consecutive connections that each lived under 10 s (sustained churn) — its wave streams end with a `redial_failed` event rather than raising an unhandled rejection or spinning forever.
@@ -323,8 +343,8 @@ Retry policies differ. Python retries transient WebSocket/network failures with 
 | `session.close()` | Send `urun.session.end` (the explicit end: the server releases the session's compute at once, not after its re-attach grace), then close the connection |
 | `Wave` | Decoded complete answer set (§6) |
 | Predicates and handlers | Client-side evaluation; they do not suppress server questions |
-| `session.add_questions` / `remove_questions` (TypeScript: `addQuestions` / `removeQuestions`) | One revision per tick: a `session.questions.update` delta when the server has `questions.delta`, else a barge-in and a whole `session.update` (§2.1) |
-| `Machine` and the `sense` CLI | Client-side: a machine owns its guards' questions through those deltas, adding each when its transition is added and removing it when no transition needs it. The CLI runs plan lines through a machine; it adds no wire messages |
+| `session.set_questions` / `add_questions` / `remove_questions` (TypeScript: `setQuestions` / `addQuestions` / `removeQuestions`) | One revision per change: `session.update` with only `session.params.questions` when the server lists `"questions"` in `input_modalities`, else a barge-in and a whole `session.update` (§2.1) |
+| `Machine` and the `sense` CLI | Client-side: a machine owns its guards' questions through those changes, adding each when its transition is added and removing it when no transition needs it. The CLI runs plan lines through a machine; it adds no wire messages |
 
 Python's `session.attach(audio=…, video=…, text=…)` pumps inputs concurrently with wave consumption. TypeScript's `session.attach(stream | sources)` streams a live browser MediaStream or programmatic sources the same way; `run()` dials on first read and is the wave loop in both. Audio pushed before the dial is buffered client-side and replayed onto the fresh wire before any turn opens. See the [README](../README.md).
 

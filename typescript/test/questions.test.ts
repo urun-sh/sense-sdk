@@ -24,11 +24,11 @@ class FakeWire {
 
 const noul = (name: string): Question => new Question({ name, kind: "noul", instructions: `${name}?` });
 
-async function open(names: string[], capabilities?: string[]): Promise<{ s: Session; w: FakeWire; waves: string[][] }> {
+async function open(names: string[], inputs?: string[]): Promise<{ s: Session; w: FakeWire; waves: string[][] }> {
   const w = new FakeWire();
   const s = new Session({ apiKey: "k", questions: names.map(noul), wireFactory: () => Promise.resolve(w as never) });
   await s.connect();
-  if (capabilities) w.emit({ type: "session.created", session: { capabilities } });
+  if (inputs) w.emit({ type: "session.created", session: { input_modalities: inputs } });
   const waves: string[][] = [];
   s.context.onWave((ctx) => waves.push(ctx.latest()!.questionIds().sort()));
   w.sent = [];
@@ -42,6 +42,15 @@ function wave(w: FakeWire, names: string[], rev?: number): void {
   );
   lines.push(JSON.stringify({ event: "sense.wave", ...(rev === undefined ? {} : { rev }) }));
   w.emit({ type: "response.output_text.delta", delta: `${lines.join("\n")}\n` });
+}
+
+/** The question changes sent into the running turn: each one's revision and question names. */
+function changes(w: FakeWire): { rev: number; names: string[] }[] {
+  return w.sent
+    .map((m) => (m.session as { params?: { questions?: string } } | undefined)?.params?.questions)
+    .filter((q) => q !== undefined)
+    .map((q) => JSON.parse(q) as { rev: number; questions: Record<string, unknown> })
+    .map(({ rev, questions }) => ({ rev, names: Object.keys(questions) }));
 }
 
 const tick = async (): Promise<void> => {
@@ -79,28 +88,7 @@ describe("question revisions", () => {
     await s.close();
   });
 
-  test("with questions.delta, adds and removes made in one tick go out as one delta with no cancel", async () => {
-    const { s, w, waves } = await open(["a", "b"], ["questions.delta"]);
-    void s.addQuestion(noul("c"));
-    void s.removeQuestions(["a"]);
-    await tick();
-    expect(w.types()).toEqual(["session.questions.update"]);
-    const update = w.sent[0]!;
-    expect(update.add).toEqual({ c: { type: "noul", instructions: "c?" } });
-    expect(update.remove).toEqual(["a"]);
-    const rev = update.rev as number;
-    expect(s.questions.map((q) => q.name)).toEqual(["b", "c"]);
-    // A tagged wave decodes against the revision it names, even while a newer one is out.
-    wave(w, ["a", "b"], rev - 1);
-    wave(w, ["b", "c"], rev);
-    expect(waves).toEqual([
-      ["a", "b"],
-      ["b", "c"],
-    ]);
-    await s.close();
-  });
-
-  test("without deltas a removal waits for the next add, or 3 s, so it costs no re-latch of its own", async () => {
+  test("a server that takes no live change gets a removal with the next add, or after 3 s, so it costs no re-latch of its own", async () => {
     vi.useFakeTimers();
     try {
       const { s, w } = await open(["a", "b"]);
@@ -122,25 +110,70 @@ describe("question revisions", () => {
       vi.useRealTimers();
     }
   });
+});
 
-  test("question_invalid rolls the set back to the kept revision and rejects the latch", async () => {
-    const { s, w } = await open(["a"], ["questions.delta"]);
+describe("question changes into the running turn (protocol §2.1)", () => {
+  test("adds and removes made in one tick go into the running turn as one whole set, with no cancel", async () => {
+    const { s, w, waves } = await open(["a", "b"], ["questions"]);
+    void s.addQuestion(noul("c"));
+    void s.removeQuestions(["a"]);
+    await tick();
+    expect(w.types()).toEqual(["session.update"]);
+    const { rev, names } = changes(w)[0]!;
+    expect(names).toEqual(["b", "c"]);
+    expect(s.questions.map((q) => q.name)).toEqual(["b", "c"]);
+    // A tagged wave decodes against the revision it names, even while a newer one is out.
+    wave(w, ["a", "b"], rev - 1);
+    wave(w, ["b", "c"], rev);
+    expect(waves).toEqual([
+      ["a", "b"],
+      ["b", "c"],
+    ]);
+    await s.close();
+  });
+
+  test("a set that shares no question with the old one drops no wave, and each wave is delivered on its last line", async () => {
+    const { s, w, waves } = await open(["a", "b"], ["questions"]);
+    s.setQuestions([noul("c")]);
+    const { rev } = changes(w)[0]!;
+    const line = (id: string, r: number): void =>
+      w.emit({
+        type: "response.output_text.delta",
+        delta: `${JSON.stringify({ event: "sense.decision", id, t_ms: 0, choice: true, probabilities: { true: 0.9, false: 0.1 }, confidence: 0.9, rev: r })}\n`,
+      });
+    line("a", rev - 1);
+    expect(waves).toEqual([]);
+    line("b", rev - 1);
+    expect(waves).toEqual([["a", "b"]]);
+    line("c", rev);
+    expect(waves).toEqual([["a", "b"], ["c"]]);
+    expect(s.stats.protocolErrors).toBe(0);
+    await s.close();
+  });
+
+  test("a refused revision rolls the set back, rejects the latch, and its number is never used again", async () => {
+    const { s, w } = await open(["a"], ["questions"]);
+    const codes: (string | undefined)[] = [];
+    s.onEvent((ev) => codes.push(ev.code));
     const latch = s.addQuestion(noul("bad"));
     await tick();
-    const rev = w.sent[0]!.rev;
-    w.emit({ type: "error", error: { code: "question_invalid", message: "bad criteria", rev } });
+    const { rev } = changes(w)[0]!;
+    w.emit({ type: "response.output_text.delta", delta: `${JSON.stringify({ event: "sense.questions", rev, error: "bad criteria" })}\n` });
     const err = await latch.then(
       () => undefined,
       (e: unknown) => e,
     );
     if (!(err instanceof ProtocolError)) throw new Error(`expected a ProtocolError, got ${String(err)}`);
     expect(err.code).toBe("question_invalid");
+    expect(codes).toEqual(["question_invalid"]);
     expect(s.questions.map((q) => q.name)).toEqual(["a"]);
+    s.setQuestions([noul("b")]);
+    expect(changes(w)[1]).toEqual({ rev: rev + 1, names: ["b"] });
     await s.close();
   });
 
   test("an unchanged re-add sends nothing and settles at once", async () => {
-    const { s, w } = await open(["a"], ["questions.delta"]);
+    const { s, w } = await open(["a"], ["questions"]);
     const latch = s.addQuestion(noul("a"));
     await tick();
     expect(w.types()).toEqual([]);
@@ -149,7 +182,14 @@ describe("question revisions", () => {
     await s.close();
   });
 
+  test("an empty set stops the running turn: no turn runs without questions", async () => {
+    const { s, w } = await open(["a"], ["questions"]);
+    s.setQuestions([]);
+    expect(w.types()).toEqual(["response.cancel", "session.update"]);
+    await s.close();
+  });
 });
+
 test("decodes a member text head and text revision", () => {
   const q = new Question({ name: "text", kind: "text", instructions: "Return text" });
   const w = Wave.decode([q], {
@@ -224,6 +264,57 @@ describe("video questions (modality video, protocol §6.5)", () => {
   });
 });
 
+describe("point questions (protocol §6.6)", () => {
+  const answer = (target: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    event: "sense.decision", id: "where", t_ms: 0, wave: "point", choice: null, probabilities: {}, confidence: 0.8,
+    type: "point", point: [0.25, 0.5], bbox: [0.2, 0.4, 0.3, 0.6], visible: 0.9, instructions: target, media_ref: "ab12", ...extra,
+  });
+
+  async function openPointing(): Promise<{ s: Session; w: FakeWire; waves: Wave[]; first: Record<string, unknown> }> {
+    const w = new FakeWire();
+    const where = new Question({ name: "where", kind: "point", instructions: "Click Save" });
+    const s = new Session({ apiKey: "k", questions: [noul("said"), where], wireFactory: () => Promise.resolve(w as never) });
+    await s.connect();
+    const first = w.sent.find((m) => m.type === "session.update")!;
+    const waves: Wave[] = [];
+    s.context.onWave((ctx) => waves.push(ctx.latest()!));
+    return { s, w, waves, first };
+  }
+  const emit = (w: FakeWire, line: unknown): void => w.emit({ type: "response.output_text.delta", delta: `${JSON.stringify(line)}\n` });
+
+  test("each point answer is delivered at once, and audio waves answer the other questions", async () => {
+    const { s, w, waves, first } = await openPointing();
+    const questions = JSON.parse(String((first.session as Record<string, unknown>).instructions)).questions;
+    expect(questions.where).toEqual({ type: "point", instructions: "Click Save" });
+    const said = { event: "sense.decision", id: "said", t_ms: 0, choice: true, probabilities: { true: 0.9, false: 0.1 }, confidence: 0.9 };
+    emit(w, said);
+    emit(w, answer("Click Save"));
+    emit(w, answer("Click Cancel", { visible: null }));
+    emit(w, said);
+    expect(waves.map((x) => x.questionIds())).toEqual([["where"], ["where"], ["said"]]);
+    expect(waves[0]!.result("where").point).toEqual({ x: 0.25, y: 0.5, bbox: [0.2, 0.4, 0.3, 0.6], visible: 0.9, target: "Click Save", frame: "ab12" });
+    expect(waves[1]!.result("where").point).toMatchObject({ target: "Click Cancel", visible: null });
+    expect(s.stats.protocolErrors).toBe(0);
+    // A failed point question is an error, never a point.
+    emit(w, { event: "sense.decision", id: "where", wave: "point", choice: null, probabilities: {}, confidence: null, skipped: true });
+    expect(waves.length).toBe(3);
+    expect(s.stats.protocolErrors).toBe(1);
+    await s.close();
+  });
+
+  test("pointAt sends one control line into the running turn, and nothing when it is not read there", async () => {
+    const { s, w } = await openPointing();
+    expect(s.pointAt("Click Cancel")).toBe(false);
+    w.emit({ type: "session.created", session: { input_modalities: ["text", "audio"] } });
+    w.sent = [];
+    expect(s.pointAt(" Click\n Cancel ")).toBe(true);
+    expect(w.sent).toEqual([
+      { type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text: "[point] Click Cancel" }] } },
+    ]);
+    await s.close();
+  });
+});
+
 describe("session params (protocol §2)", () => {
   async function firstUpdate(params?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const w = new FakeWire();
@@ -268,6 +359,16 @@ describe("typed text for the running turn (protocol §5.3)", () => {
     w.emit({ type: "session.updated", session: { input_modalities: ["audio"] } });
     expect(s.appendText("open the terminal")).toBe(false);
     expect(w.sent).toEqual([]);
+    await s.close();
+  });
+  test("attach text reaches the running turn without waiting for a reopen", async () => {
+    const { s, w } = await open(["a"]);
+    w.emit({ type: "session.created", session: { input_modalities: ["audio", "text"] } });
+    const state = s as unknown as { turnOpen: boolean };
+    state.turnOpen = true;
+    await s.attach({ text: ["mid-turn context"] });
+    await tick();
+    expect(w.sent).toEqual([typed("mid-turn context")]);
     await s.close();
   });
 });

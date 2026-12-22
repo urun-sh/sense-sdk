@@ -23,13 +23,19 @@ interface Waiter {
   reject: (err: Error) => void;
 }
 
-/** The question sets one wave of a revision may answer (protocol §6.5): a
- * visual wave answers the `modality: "video"` questions; an audio wave the
- * others, or every question on a server that does not split by modality. */
-export function waveSets(questions: readonly Question[], visual: boolean): (readonly Question[])[] {
-  const video = questions.filter((q) => q.modality === "video");
-  if (visual) return [video];
-  return video.length ? [questions, questions.filter((q) => q.modality !== "video")] : [questions];
+/** Which wave a decision record belongs to: its `wave` tag, or the audio cadence without one. */
+export type WaveKind = "audio" | "visual" | "point";
+
+/** The question sets one wave of a revision may answer: a point wave answers
+ * the point questions (protocol §6.6) and a visual wave the
+ * `modality: "video"` questions (§6.5); an audio wave the others, or every
+ * question but the point ones on a server that does not split by modality. */
+export function waveSets(questions: readonly Question[], wave: WaveKind): (readonly Question[])[] {
+  if (wave === "point") return [questions.filter((q) => q.kind === "point")];
+  const decided = questions.filter((q) => q.kind !== "point");
+  const video = decided.filter((q) => q.modality === "video");
+  if (wave === "visual") return [video];
+  return video.length ? [decided, decided.filter((q) => q.modality !== "video")] : [decided];
 }
 
 /**
@@ -43,6 +49,8 @@ export class QuestionRevisions {
   private revs: Revision[];
   private waiters: Waiter[] = [];
   private answeredRev = -1;
+  /** The last number given out; a refused one stays used. */
+  private lastRev = 0;
 
   constructor(questions: readonly Question[] = []) {
     this.revs = [{ rev: 0, questions: questions.slice(), sentAt: 0 }];
@@ -65,14 +73,19 @@ export class QuestionRevisions {
 
   /** A new revision went out: older ones stay decodable until a wave of this one arrives. */
   commit(questions: readonly Question[], now = Date.now()): number {
-    const rev = this.rev + 1;
+    const rev = ++this.lastRev;
     this.revs.push({ rev, questions: questions.slice(), sentAt: now });
     return rev;
   }
 
+  /** The questions of revision `rev`, while a wave of it can still arrive. */
+  sent(rev: number | undefined): readonly Question[] | undefined {
+    return this.revs.find((r) => r.rev === rev)?.questions;
+  }
+
   /** A fresh wire got the whole set: nothing older can still arrive. */
   reset(questions: readonly Question[], now = Date.now()): number {
-    const rev = this.rev + 1;
+    const rev = ++this.lastRev;
     this.revs = [{ rev, questions: questions.slice(), sentAt: now }];
     return rev;
   }
@@ -89,16 +102,16 @@ export class QuestionRevisions {
     return p;
   }
 
-  /** Decode one assembled wave; `visual` for a per-frame visual wave (§6.5). `tag` is the server's `rev`, when it
+  /** Decode one assembled wave of the given kind. `tag` is the server's `rev`, when it
    * sent one; a tag that names no pending revision (a server that numbers its own) falls back to matching the answer ids. */
-  decode(payload: { wave_id: number; t_ms: number; results: Record<string, unknown> }, tag?: number, now = Date.now(), visual = false): Wave {
+  decode(payload: { wave_id: number; t_ms: number; results: Record<string, unknown> }, tag?: number, now = Date.now(), kind: WaveKind = "audio"): Wave {
     const ids = Object.keys(payload.results);
     const exact = (qs: readonly Question[]) => qs.length === ids.length && qs.every((q) => q.name in payload.results);
     const tagged = tag === undefined ? [] : this.revs.filter((r) => r.rev === tag);
-    const candidates = tagged.length ? tagged : this.revs.filter((r) => waveSets(r.questions, visual).some(exact)).reverse();
+    const candidates = tagged.length ? tagged : this.revs.filter((r) => waveSets(r.questions, kind).some(exact)).reverse();
     // Each candidate revision's wave sets, the ones these ids answer exactly first.
     const tries = candidates.flatMap((r) => {
-      const sets = waveSets(r.questions, visual);
+      const sets = waveSets(r.questions, kind);
       return [...sets.filter(exact), ...sets.filter((s) => !exact(s))].map((qs) => ({ r, qs }));
     });
     let firstErr: unknown;
@@ -114,7 +127,7 @@ export class QuestionRevisions {
     }
     if (firstErr !== undefined) throw firstErr;
     // No revision has exactly these ids: report against the newest.
-    return Wave.decode(waveSets(this.current, visual)[0]!, payload);
+    return Wave.decode(waveSets(this.current, kind)[0]!, payload);
   }
 
   private answer(r: Revision, now: number): void {
@@ -126,8 +139,9 @@ export class QuestionRevisions {
     this.waiters = this.waiters.filter((x) => x.rev > r.rev);
   }
 
-  /** The server refused revision `rev` (`question_invalid`): it keeps the
-   * previous one. Returns the questions now current, or null if `rev` is unknown. */
+  /** The server refused revision `rev`: it keeps the previous one. Returns the
+   * questions now current, or null if `rev` is unknown. The number is never
+   * used again, so a server can tell the next set from the refused one. */
   refuse(rev: number, err: Error): readonly Question[] | null {
     const i = this.revs.findIndex((r) => r.rev === rev);
     if (i < 0) return null;

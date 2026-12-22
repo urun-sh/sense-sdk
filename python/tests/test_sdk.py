@@ -584,6 +584,28 @@ def test_wire_text_only_session():
 
     asyncio.run(go())
 
+def test_text_attach_bypasses_next_turn_queue_when_live_text_is_supported():
+    async def go():
+        sent = []
+
+        class Wire:
+            closed = False
+
+            async def send(self, payload):
+                sent.append(payload)
+
+        s = Session(api_key="sk-test")
+        s._wire = Wire()
+        s._loop = asyncio.get_running_loop()
+        s._turn_open = True
+        s._live_text = True
+        s._text_in.push("mid-turn context")
+        assert not s._text_out
+        await asyncio.sleep(0)
+        assert sent == [s._text_item("mid-turn context")]
+
+    asyncio.run(go())
+
 
 # ---------------------------------------------------------------------------
 # prod lax 2026-11-20: a long-lived cadence response ends status=incomplete
