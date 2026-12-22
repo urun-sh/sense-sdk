@@ -1,0 +1,187 @@
+From 51589e0eececc433ce927feb028ba240d2ab5758 Mon Sep 17 00:00:00 2001
+From: "urun-sandbox[bot]" <urun-sandbox[bot]@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:36:41 +0000
+Subject: [PATCH] release: publish on a merged version bump; no tag or click
+ needed
+
+---
+ .github/workflows/release.yml | 83 ++++++++++++++++++++++++-----------
+ AGENTS.md                     |  2 +-
+ CONTRIBUTING.md               |  4 +-
+ 3 files changed, 61 insertions(+), 28 deletions(-)
+
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index c0d018e..5e689b0 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -1,18 +1,26 @@
+ name: release
+ 
+-# Tag-triggered release for the public SDKs. The tag is the release decision:
+-# publishing happens only for a v* tag whose version matches BOTH
+-# python/pyproject.toml and typescript/package.json, after the release
+-# candidate passes the clean-consumer gates. workflow_dispatch exists only to
+-# re-run a failed publish from the same tag (dispatch from a branch fails the
+-# version assertion).
++# A merged version bump is the release decision: a push to main that touches a
++# package manifest publishes the version both python/pyproject.toml and
++# typescript/package.json declare, once a registry is missing it, after the
++# release candidate passes the clean-consumer gates. No tag or click is needed
++# (the release-tags ruleset blocks bots from creating v* tags). A v* tag push
++# still publishes, and must match both versions. A change to this file on main
++# also releases, so a fix to the release itself re-runs it.
+ on:
+   push:
++    branches: [main]
+     tags: ['v*']
++    # Path filters do not apply to tag pushes.
++    paths:
++      - python/pyproject.toml
++      - typescript/package.json
++      - .github/workflows/release.yml
+   workflow_dispatch:
+ 
++# One release at a time, whether it came from main or from a tag.
+ concurrency:
+-  group: ${{ github.workflow }}-${{ github.ref }}
++  group: ${{ github.workflow }}
+   cancel-in-progress: false
+ 
+ permissions:
+@@ -25,44 +33,66 @@ jobs:
+     timeout-minutes: 5
+     outputs:
+       version: ${{ steps.versions.outputs.version }}
++      tag: ${{ steps.versions.outputs.tag }}
++      release: ${{ steps.versions.outputs.release }}
+     steps:
+       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+         with:
+           persist-credentials: false
+-      - name: Assert the release tag matches both package versions
++      - name: Resolve the version to release
+         id: versions
+         run: |
+           set -euo pipefail
++          py="$(python3 -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])')"
++          ts="$(node -p 'require("./typescript/package.json").version')"
++          if [ "$py" != "$ts" ]; then
++            echo "::error::python/pyproject.toml (${py}) and typescript/package.json (${ts}) versions differ."
++            exit 1
++          fi
++          release=true
+           case "$GITHUB_REF" in
+-            refs/tags/v*) version="${GITHUB_REF#refs/tags/v}" ;;
++            refs/tags/v*)
++              tag="${GITHUB_REF#refs/tags/}"
++              if [ "$tag" != "v${py}" ]; then
++                echo "::error::tag ${tag} does not match the package version (${py}); fix the version and re-tag."
++                exit 1
++              fi
++              ;;
++            refs/heads/main)
++              # release-X, not vX: the workflow token may not create v* tags.
++              tag="release-${py}"
++              # A manifest change that keeps the version (a dependency bump)
++              # has nothing to release. (Read into a variable, not a pipe:
++              # grep -q exiting early would fail curl under pipefail.)
++              index="$(curl -fsS -H 'Cache-Control: no-cache' https://pypi.org/simple/urun-sense/)"
++              if grep -qF "urun_sense-${py}.tar.gz" <<<"$index" \
++                  && npm view "@urun-sh/sense@${py}" version >/dev/null 2>&1; then
++                release=false
++              fi
++              ;;
+             *)
+-              echo "::error::release runs only from a v* tag ref (got ${GITHUB_REF}). For a re-run, dispatch this workflow from the tag."
++              echo "::error::release runs only from main or a v* tag (got ${GITHUB_REF})."
+               exit 1
+               ;;
+           esac
+-          py="$(python3 -c 'import tomllib; print(tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"])')"
+-          ts="$(node -p 'require("./typescript/package.json").version')"
+-          if [ "$version" != "$py" ]; then
+-            echo "::error::tag v${version} does not match python/pyproject.toml version (${py}); fix the version and re-tag."
+-            exit 1
+-          fi
+-          if [ "$version" != "$ts" ]; then
+-            echo "::error::tag v${version} does not match typescript/package.json version (${ts}); fix the version and re-tag."
+-            exit 1
+-          fi
+           # python/ and typescript/ carry real-file LICENSE copies (hatchling
+           # and npm only embed files that exist inside their own directory).
+           # Fail hard if either copy has drifted from the canonical root LICENSE.
+           diff LICENSE python/LICENSE
+           diff LICENSE typescript/LICENSE
+-          echo "Releasing urun-sense and @urun-sh/sense v${version}."
+-          echo "version=${version}" >> "$GITHUB_OUTPUT"
++          echo "v${py} from ${GITHUB_REF}: release=${release}"
++          {
++            echo "version=${py}"
++            echo "tag=${tag}"
++            echo "release=${release}"
++          } >> "$GITHUB_OUTPUT"
+ 
+   # Build the exact distributions that will be published and run the
+   # clean-consumer check against the built wheel. The publish job ships these
+   # artifacts — never a rebuild — so the gate result applies to the release.
+   python-gate:
+     needs: version
++    if: ${{ needs.version.outputs.release == 'true' }}
+     runs-on: ubuntu-24.04
+     timeout-minutes: 10
+     steps:
+@@ -101,6 +131,7 @@ jobs:
+   # clean-consumer checks against it.
+   ts-gate:
+     needs: version
++    if: ${{ needs.version.outputs.release == 'true' }}
+     runs-on: ubuntu-24.04
+     timeout-minutes: 10
+     steps:
+@@ -341,16 +372,18 @@ jobs:
+       - name: Create the GitHub release
+         env:
+           GH_TOKEN: ${{ github.token }}
++          TAG: ${{ needs.version.outputs.tag }}
+           VERSION: ${{ needs.version.outputs.version }}
+         run: |
+           set -euo pipefail
+           # There is no checkout in this job, so gh must be told the
+           # repository explicitly instead of inferring it from a remote.
+-          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+-            echo "Release v${VERSION} already exists; skipping."
++          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
++            echo "Release ${TAG} already exists; skipping."
+           else
+-            gh release create "v${VERSION}" dist/urun_sense-* npm-dist/urun-sh-sense-*.tgz \
++            gh release create "$TAG" dist/urun_sense-* npm-dist/urun-sh-sense-*.tgz \
+               --repo "$GITHUB_REPOSITORY" \
++              --target "$GITHUB_SHA" \
+               --title "v${VERSION}" \
+               --generate-notes
+           fi
+diff --git a/AGENTS.md b/AGENTS.md
+index 73db375..1ac0211 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -25,4 +25,4 @@
+ - Edit the source files at `examples/{python,typescript,assets}`, not `typescript/dist/` and not the staged copies: the Python build hook (`python/hatch_build.py`) stages the repo-root examples into `python/src/sense/examples/`, and `npm run build` (`typescript/scripts/stage-assets.mjs`) stages them into `typescript/examples/`. Both staged trees are gitignored.
+ - Keep the root README and both package READMEs consistent when changing public examples or requirements.
+ - Keep `LICENSE`, `python/LICENSE`, and `typescript/LICENSE` identical. Both published packages need their own license copy.
+-- For a release, keep the Python and TypeScript package versions and applicable lockfiles consistent. The `v*` tag workflow publishes to PyPI and npm; creating or pushing a release tag is a publishing action.
++- For a release, keep the Python and TypeScript package versions and applicable lockfiles consistent. Merging a version bump to `main` publishes to PyPI and npm (`release.yml`), so a version bump is a publishing action; so is pushing a `v*` tag.
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index 27fede0..5081785 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -48,5 +48,5 @@ and test both language implementations. Document intentional differences.
+ Build outputs are generated, not edited. The sample WAV has one tracked copy
+ at `examples/assets/`; both package builds stage it. Packaging changes must
+ pass the clean-consumer checks in CI. Keep all three license copies identical.
+-The release workflow publishes on `v*` tags; do not create release tags as part
+-of a contribution.
++The release workflow publishes when a version bump lands on `main` (and on `v*`
++tags); change package versions only in a pull request that means to release.
+-- 
+2.39.5
+
