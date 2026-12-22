@@ -15,6 +15,7 @@ export class Sense {
   readonly hz: number;
   readonly transport: Transport;
   readonly allowInsecure: boolean;
+  readonly params?: Record<string, unknown>;
   private questions: Question[] = [];
   private whens: { pred: Predicate; handler: WaveHandler }[] = [];
   private waveHandlers: { handler: WaveHandler; opts: { coalesce?: boolean } }[] = [];
@@ -31,6 +32,7 @@ export class Sense {
     this.hz = opts.hz ?? Session.DEFAULT_HZ;
     this.transport = opts.transport ?? "auto";
     this.allowInsecure = opts.allowInsecure ?? false;
+    this.params = opts.params;
     // Fail at construction, not at the first session(): an app should learn
     // about an unsafe SENSE_BASE_URL at startup.
     if (this.baseUrl !== undefined) checkBaseUrl(this.baseUrl, this.allowInsecure);
@@ -39,20 +41,26 @@ export class Sense {
   /** Register a binary question. The NAME is the first positional argument —
    * it is the answer key on every wave. Criteria (the {true, false}
    * description pair) is optional; the server defaults to true/false. */
-  noul(name: string, opts: { instructions: string; criteria?: NoulCriteria }): Question {
-    return this.register({ name, kind: "noul", instructions: opts.instructions, criteria: opts.criteria });
+  noul(name: string, opts: { instructions: string; criteria?: NoulCriteria; modality?: "video" }): Question {
+    return this.register({ name, kind: "noul", ...opts });
   }
 
   /** Register an n-way choice question. Criteria is the required
    * name -> description map (Jev-style; insertion order is the wire order). */
-  choice(name: string, opts: { instructions: string; criteria: ChoiceCriteria }): Question {
-    return this.register({ name, kind: "choice", instructions: opts.instructions, criteria: opts.criteria });
+  choice(name: string, opts: { instructions: string; criteria: ChoiceCriteria; modality?: "video" }): Question {
+    return this.register({ name, kind: "choice", ...opts });
   }
 
   /** Register an ordinal score question, 2..10 levels. Criteria is the
    * ordered array of level descriptions, low end first. */
-  score(name: string, opts: { instructions: string; criteria: ScoreCriteria }): Question {
-    return this.register({ name, kind: "score", instructions: opts.instructions, criteria: opts.criteria });
+  score(name: string, opts: { instructions: string; criteria: ScoreCriteria; modality?: "video" }): Question {
+    return this.register({ name, kind: "score", ...opts });
+  }
+
+  /** Register a point question: where on the newest video frame is the thing
+   * `instructions` names? `session.pointAt(...)` names another (protocol §6.6). */
+  point(name: string, opts: { instructions: string }): Question {
+    return this.register({ name, kind: "point", ...opts });
   }
 
   private register(init: QuestionInit): Question {
@@ -101,6 +109,7 @@ export class Sense {
       hz: this.hz,
       transport: this.transport,
       allowInsecure: this.allowInsecure,
+      params: this.params,
       questions: this.questions,
     });
     for (const { pred, handler } of this.whens) s.context.when(pred, handler);

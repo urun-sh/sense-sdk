@@ -101,10 +101,21 @@ def test_score_semantics():
     assert u.value == pytest.approx(0.4 + 2 * 0.5)  # expected ordinal
     assert u.top == u.level == "blocking, act now"  # the level's description
     assert u.p_at_least("time sensitive today") == pytest.approx(0.9)  # p1 + p2
+
+
     assert u.p_at_least(2) == pytest.approx(0.5)  # index form
     assert u.p_at_least(0) == pytest.approx(1.0)
     with pytest.raises(ProtocolError):
         u.p_at_least("nope")
+
+def test_text_head_decodes_member_text_revision():
+    q = Question(name="text", kind=QuestionKind.TEXT, instructions="Return text")
+    w = Wave.decode(
+        [q],
+        {"wave_id": 7, "t_ms": 42, "results": {"text": {"text": "hello", "text_rev": 3, "confidence": 0.9}}},
+    )
+    assert w.result("text").text == "hello"
+    assert w.result("text").text_rev == 3
 
 
 def test_missing_and_unknown_raise():
@@ -314,7 +325,7 @@ def test_jev_shape_only():
         ]
         assert params[0].name == "name" and params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
         assert all(
-            p.name in ("instructions", "criteria") and p.kind is inspect.Parameter.KEYWORD_ONLY
+            p.name in ("instructions", "criteria", "modality") and p.kind is inspect.Parameter.KEYWORD_ONLY
             for p in params[1:]
         )
 
@@ -570,6 +581,28 @@ def test_wire_text_only_session():
             assert "response.create" in state["messages"]
         finally:
             await runner.cleanup()
+
+    asyncio.run(go())
+
+def test_text_attach_bypasses_next_turn_queue_when_live_text_is_supported():
+    async def go():
+        sent = []
+
+        class Wire:
+            closed = False
+
+            async def send(self, payload):
+                sent.append(payload)
+
+        s = Session(api_key="sk-test")
+        s._wire = Wire()
+        s._loop = asyncio.get_running_loop()
+        s._turn_open = True
+        s._live_text = True
+        s._text_in.push("mid-turn context")
+        assert not s._text_out
+        await asyncio.sleep(0)
+        assert sent == [s._text_item("mid-turn context")]
 
     asyncio.run(go())
 

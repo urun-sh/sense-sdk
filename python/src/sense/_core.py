@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import operator
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -22,11 +23,13 @@ log = logging.getLogger("sense")
 
 __all__ = [
     "Context",
+    "Latch",
     "OutOfCreditsError",
     "Predicate",
     "ProtocolError",
     "Question",
     "QuestionKind",
+    "QuestionRevisions",
     "Result",
     "Score",
     "SessionEvent",
@@ -39,6 +42,11 @@ __all__ = [
 class ProtocolError(Exception):
     """A wire/protocol violation: missing or unknown answers, malformed
     events, null results. Never silently coerced to a default value."""
+
+
+class _NoResult(ProtocolError):
+    """A wave does not carry the question asked for: on a session with video
+    questions, a wave of the other set (protocol §6.5)."""
 
 
 class OutOfCreditsError(RuntimeError):
@@ -54,7 +62,8 @@ class QuestionKind(str, Enum):
     BOOL = "noul"
     CHOICE = "choice"
     SCORE = "score"
-
+    TEXT = "text"
+    POINT = "point"
 
 def _descriptions(criteria: Any, what: str) -> dict[str, str]:
     """A Jev-style name -> description criteria map: string keys, every
@@ -157,6 +166,9 @@ class Question:
     #: name -> description map; score: the ordered array of level
     #: descriptions (low end first) — Jev's shapes, nothing else.
     criteria: Any = None
+    #: ``"video"``: answered from the video stream alone, on a wave the server
+    #: runs for each new frame (protocol §6.5); None rides the audio waves.
+    modality: str | None = None
 
     def __post_init__(self) -> None:
         self.kind = QuestionKind(self.kind)
@@ -164,9 +176,13 @@ class Question:
             raise ValueError("question name must be a non-empty string")
         if not isinstance(self.instructions, str) or not self.instructions.strip():
             raise ValueError(f"question {self.name!r} needs non-empty instructions")
+        if self.modality not in (None, "video"):
+            raise ValueError(f"question {self.name!r} modality must be 'video' when given")
         self.criteria = self._validate_criteria()
 
     def _validate_criteria(self) -> Any:
+        if self.kind in (QuestionKind.TEXT, QuestionKind.POINT):
+            return None
         if self.kind is QuestionKind.NOUL:
             if self.criteria is None:
                 return None
@@ -189,7 +205,9 @@ class Question:
             return ["true", "false"]
         if self.kind is QuestionKind.CHOICE:
             return list(self.criteria)
-        return list(self.criteria)
+        if self.kind is QuestionKind.SCORE:
+            return list(self.criteria)
+        return []
 
     # -- predicate sugar ---------------------------------------------------
     @property
@@ -278,11 +296,33 @@ class Question:
     # -- wire shape --------------------------------------------------------
     def to_envelope(self) -> dict[str, Any]:
         """The instructions-envelope entry for this question (protocol.md §2):
-        exactly Jev's keys — ``type``, ``instructions``, ``criteria``."""
+        exactly Jev's keys — ``type``, ``instructions``, ``criteria``,
+        ``modality`` (only when set)."""
         entry: dict[str, Any] = {"type": self.kind.value, "instructions": self.instructions}
-        if self.kind is not QuestionKind.NOUL or self.criteria is not None:
+        if self.kind in (QuestionKind.CHOICE, QuestionKind.SCORE) or (self.kind is QuestionKind.NOUL and self.criteria is not None):
             entry["criteria"] = self.criteria
+        if self.modality is not None:
+            entry["modality"] = self.modality
+
         return entry
+
+
+@dataclass(frozen=True)
+class PointAnswer:
+    """Where a point question points (protocol §6.6). Coordinates are fractions
+    of the frame from its top left; on a frame that is not 16:9 the model also
+    sees the padding around it, so one can fall just outside 0..1."""
+
+    x: float
+    y: float
+    #: The element's box: left, top, right, bottom.
+    bbox: tuple[float, float, float, float]
+    #: P(the target is on the screen), when the server scores it.
+    visible: float | None
+    #: The instruction this answers.
+    target: str
+    #: The frame this answers: the sha1 (hex) of its JPEG bytes as sent.
+    frame: str
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +341,9 @@ class Result:
         "p",
         "distribution",
         "top",
+        "text",
+        "text_rev",
+        "point",
         "level",
         "_levels",
     )
@@ -315,6 +358,9 @@ class Result:
         p: float | None = None,
         distribution: dict[str, float] | None = None,
         top: Any = None,
+        text: str | None = None,
+        text_rev: int | None = None,
+        point: PointAnswer | None = None,
         level: str | None = None,
         levels: list[str] | None = None,
     ) -> None:
@@ -325,6 +371,9 @@ class Result:
         self.p = p
         self.distribution = distribution
         self.top = top
+        self.text = text
+        self.text_rev = text_rev
+        self.point = point
         self.level = level
         self._levels = levels
 
@@ -404,6 +453,8 @@ class _Answer:
     conf: float
     probs: Mapping[str, Any]
     choice: Any
+    text: Any
+    text_rev: Any
 
     @staticmethod
     def from_wire(ans: Mapping[str, Any], wave_id: int, qid: str) -> _Answer:
@@ -411,11 +462,7 @@ class _Answer:
             raise ProtocolError(f"wave {wave_id}: answer for {qid!r} is not an object")
         conf = ans.get("confidence")
         if conf is None:
-            # A skipped or unanswered question is a protocol error,
-            # never a silent false/hold.
             raise ProtocolError(f"wave {wave_id}: null answer for question {qid!r}")
-        # Absent or null means "no map"; any other non-object ([] , "", 0) is
-        # malformed rather than silently empty (TS parity: `?? {}`).
         probs = ans.get("probabilities")
         if probs is None:
             probs = {}
@@ -425,16 +472,66 @@ class _Answer:
             conf=_finite(conf, f"wave {wave_id}: confidence for {qid!r}"),
             probs=probs,
             choice=ans.get("choice"),
+            text=ans.get("text"),
+            text_rev=ans.get("text_rev"),
         )
-
 
 def _result_from(q: Question, ans: Mapping[str, Any], wave_id: int) -> Result:
     a = _Answer.from_wire(ans, wave_id, q.name)
+    if q.kind is QuestionKind.TEXT:
+        if not isinstance(a.text, str) or not a.text.strip():
+            raise ProtocolError(f"wave {wave_id}: text answer for {q.name!r} has no text")
+        if not isinstance(a.text_rev, int) or isinstance(a.text_rev, bool) or a.text_rev < 0:
+            raise ProtocolError(f"wave {wave_id}: text_rev for {q.name!r} is not a non-negative integer")
+        return Result(
+            wave_id=wave_id,
+            kind=q.kind,
+            confidence=a.conf,
+            value=a.text,
+            p=a.conf,
+            distribution={},
+            top=a.text,
+            text=a.text,
+            text_rev=a.text_rev,
+        )
+    if q.kind is QuestionKind.POINT:
+        return _result_point(q, ans, wave_id, a)
     if q.kind is QuestionKind.NOUL:
         return _result_noul(q, ans, wave_id, a)
     if q.kind is QuestionKind.CHOICE:
         return _result_choice(q, wave_id, a)
     return _result_score(q, ans, wave_id, a)
+
+
+def _numbers(v: Any, n: int, what: str) -> tuple[float, ...]:
+    if not isinstance(v, (list, tuple)) or len(v) != n:
+        raise ProtocolError(f"{what} is not {n} numbers: {v!r}")
+    return tuple(_finite(x, what) for x in v)
+
+
+def _result_point(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer) -> Result:
+    target, frame, visible = ans.get("instructions"), ans.get("media_ref"), ans.get("visible")
+    if not isinstance(target, str) or not isinstance(frame, str):
+        raise ProtocolError(f"wave {wave_id}: point answer for {q.name!r} does not name its target and frame")
+    x, y = _numbers(ans.get("point"), 2, f"wave {wave_id}: point for {q.name!r}")
+    left, top, right, bottom = _numbers(ans.get("bbox"), 4, f"wave {wave_id}: bbox for {q.name!r}")
+    return Result(
+        wave_id=wave_id,
+        kind=q.kind,
+        confidence=a.conf,
+        value=a.conf,
+        p=a.conf,
+        distribution={},
+        top="",
+        point=PointAnswer(
+            x=x,
+            y=y,
+            bbox=(left, top, right, bottom),
+            visible=None if visible is None else _prob(visible, f"wave {wave_id}: visible for {q.name!r}"),
+            target=target,
+            frame=frame,
+        ),
+    )
 
 
 def _result_noul(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer) -> Result:
@@ -571,7 +668,7 @@ class Wave:
         try:
             return self._results[qid]
         except KeyError:
-            raise ProtocolError(f"wave {self.wave_id}: no result for question {qid!r}") from None
+            raise _NoResult(f"wave {self.wave_id}: no result for question {qid!r}") from None
 
     @classmethod
     def decode(
@@ -676,19 +773,22 @@ class Predicate:
     """Composable boolean tree over wave results; callable as ``pred(wave)``,
     optionally stateful (``between`` latches per instance)."""
 
-    __slots__ = ("_fn", "_neg")
+    __slots__ = ("_fn", "_neg", "_qids")
 
     def __init__(self, arg: Any, subject: Any = None, value: Any = None) -> None:
         self._neg = False
+        self._qids: frozenset[str] = frozenset()
         if isinstance(arg, str):
             if arg not in _OPS:
                 raise ValueError(f"unknown comparator {arg!r}; expected one of {sorted(_OPS)}")
             if subject is None:
                 raise ValueError(f"comparator {arg!r} needs a subject")
             op, subj, val = arg, subject, value
+            self._qids = frozenset({subj[1]})
             self._fn = lambda w: bool(_OPS[op](_subject_value(subj, w, op), val))
         elif isinstance(arg, tuple):
             subj = arg
+            self._qids = frozenset({subj[1]})
             self._fn = lambda w: bool(_subject_value(subj, w))
         elif callable(arg):
             fn = arg
@@ -699,21 +799,30 @@ class Predicate:
             )
 
     @classmethod
-    def _wrap(cls, fn: Callable[[Wave], bool]) -> Predicate:
+    def _wrap(cls, fn: Callable[[Wave], bool], qids: frozenset[str] = frozenset()) -> Predicate:
         p = cls.__new__(cls)
         p._neg = False
         p._fn = fn
+        p._qids = qids
         return p
+
+    @property
+    def qids(self) -> frozenset[str]:
+        """The questions this predicate reads; empty for a plain callable,
+        whose reads the SDK cannot see."""
+        return self._qids
 
     @classmethod
     def all_of(cls, *preds: Any) -> Predicate:
         children = tuple(_as_predicate(p) for p in preds)
-        return cls._wrap(lambda w: all(p(w) for p in children))
+        qids = frozenset().union(*(p.qids for p in children))
+        return cls._wrap(lambda w: all(p(w) for p in children), qids)
 
     @classmethod
     def any_of(cls, *preds: Any) -> Predicate:
         children = tuple(_as_predicate(p) for p in preds)
-        return cls._wrap(lambda w: any(p(w) for p in children))
+        qids = frozenset().union(*(p.qids for p in children))
+        return cls._wrap(lambda w: any(p(w) for p in children), qids)
 
     @classmethod
     def between(cls, subject: Any, enter: float, exit: float) -> Predicate:
@@ -734,7 +843,7 @@ class Predicate:
                 return True
             return False
 
-        return cls._wrap(_latch)
+        return cls._wrap(_latch, frozenset({subj[1]}))
 
     def __call__(self, wave: Wave) -> bool:
         v = self._fn(wave)
@@ -744,6 +853,7 @@ class Predicate:
         clone = Predicate.__new__(Predicate)
         clone._fn = self._fn
         clone._neg = not self._neg
+        clone._qids = self._qids
         return clone
 
     def __and__(self, other: Any) -> Predicate:
@@ -785,20 +895,200 @@ def session_event(raw: Mapping[str, Any]) -> SessionEvent:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Latch:
+    """A settled question-set change: ``rev`` is the revision that carried it,
+    ``ms`` the time from sending it to the first wave that answered it."""
+
+    rev: int
+    ms: float
+
+
+@dataclass
+class _Revision:
+    rev: int
+    questions: list[Question]
+    #: When it went out (monotonic ms); 0 for a revision never sent on a wire.
+    sent_at: float
+
+
+def _settle_quietly(fut: asyncio.Future) -> None:
+    # A caller may never await a latch (a machine arming a guard): retrieve
+    # the exception so a rejection never logs "exception was never retrieved".
+    if not fut.cancelled():
+        fut.exception()
+
+
+#: Which wave a decision record belongs to: its ``wave`` tag, or the audio cadence without one.
+WAVE_KINDS = ("audio", "visual", "point")
+
+
+def wave_sets(questions: list[Question], kind: str) -> list[list[Question]]:
+    """The question sets one wave of a revision may answer: a point wave
+    answers the point questions (protocol §6.6) and a visual wave the
+    ``modality="video"`` questions (§6.5); an audio wave the others, or every
+    question but the point ones on a server that does not split by modality."""
+    if kind == "point":
+        return [[q for q in questions if q.kind is QuestionKind.POINT]]
+    decided = [q for q in questions if q.kind is not QuestionKind.POINT]
+    video = [q for q in decided if q.modality == "video"]
+    if kind == "visual":
+        return [video]
+    return [decided, [q for q in decided if q.modality != "video"]] if video else [decided]
+
+
+class QuestionRevisions:
+    """The question-set revisions a session has sent and not yet seen
+    answered, newest last (protocol §2.1). A wave decodes against the revision
+    it answers: the one the server tags (``rev``), else the newest with a wave
+    set (:func:`wave_sets`) whose names equal the wave's answer ids.
+    Completeness (§6.2) holds per wave set: a wave that answers no pending
+    revision's set completely is still a protocol error."""
+
+    def __init__(self, questions: Iterable[Question] = ()) -> None:
+        self._revs = [_Revision(0, list(questions), 0.0)]
+        self._waiters: list[tuple[int, asyncio.Future[Latch]]] = []
+        self._answered_rev = -1
+        #: The last number given out; a refused one stays used.
+        self._last_rev = 0
+
+    @property
+    def rev(self) -> int:
+        """The newest revision number."""
+        return self._revs[-1].rev
+
+    @property
+    def current(self) -> list[Question]:
+        """The newest revision's questions."""
+        return self._revs[-1].questions
+
+    @property
+    def answered(self) -> list[Question]:
+        """The questions of the revision the last decoded wave answered."""
+        return next((r.questions for r in self._revs if r.rev == self._answered_rev), [])
+
+    def commit(self, questions: Iterable[Question], now: float | None = None) -> int:
+        """A new revision went out: older ones stay decodable until a wave of this one arrives."""
+        self._last_rev += 1
+        self._revs.append(_Revision(self._last_rev, list(questions), time.monotonic() * 1000 if now is None else now))
+        return self._last_rev
+
+    def sent(self, rev: int | None) -> list[Question] | None:
+        """The questions of revision ``rev``, while a wave of it can still arrive."""
+        return next((r.questions for r in self._revs if r.rev == rev), None)
+
+    def reset(self, questions: Iterable[Question], now: float | None = None) -> int:
+        """A fresh wire got the whole set: nothing older can still arrive."""
+        self._last_rev += 1
+        self._revs = [_Revision(self._last_rev, list(questions), time.monotonic() * 1000 if now is None else now)]
+        return self._last_rev
+
+    def latch(self, rev: int) -> asyncio.Future[Latch]:
+        """Resolves at the first wave of revision ``rev`` or later. Needs a running loop."""
+        fut: asyncio.Future[Latch] = asyncio.get_running_loop().create_future()
+        fut.add_done_callback(_settle_quietly)
+        if rev <= self._answered_rev:
+            fut.set_result(Latch(rev, 0.0))
+        else:
+            self._waiters.append((rev, fut))
+        return fut
+
+    def decode(
+        self, payload: Mapping[str, Any], tag: int | None = None, now: float | None = None, kind: str = "audio"
+    ) -> Wave:
+        """Decode one assembled wave of the given :data:`WAVE_KINDS` kind.
+        ``tag`` is the server's ``rev``, when it sent one; a tag that
+        names no pending revision (a server that numbers its own) falls back to
+        matching the answer ids."""
+        raw = payload.get("results") or {}
+
+        def exact(qs: list[Question]) -> bool:
+            return len(qs) == len(raw) and all(q.name in raw for q in qs)
+
+        tagged = [r for r in self._revs if r.rev == tag] if tag is not None else []
+        candidates = tagged or [r for r in reversed(self._revs) if any(map(exact, wave_sets(r.questions, kind)))]
+        first_err: ProtocolError | None = None
+        for r in candidates:
+            sets = wave_sets(r.questions, kind)
+            for qs in sorted(sets, key=lambda s: not exact(s)):
+                try:
+                    wave = Wave.decode(qs, payload)
+                except ProtocolError as exc:
+                    first_err = first_err or exc
+                    continue
+                self._answer(r, time.monotonic() * 1000 if now is None else now)
+                return wave
+        if first_err is not None:
+            raise first_err
+        # No revision has exactly these ids: report against the newest.
+        return Wave.decode(wave_sets(self.current, kind)[0], payload)
+
+    def _answer(self, r: _Revision, now: float) -> None:
+        self._answered_rev = max(self._answered_rev, r.rev)
+        # Everything older than the answered revision can no longer arrive.
+        self._revs = [x for x in self._revs if x.rev >= r.rev]
+        ms = max(0.0, now - r.sent_at) if r.sent_at > 0 else 0.0
+        keep = []
+        for rev, fut in self._waiters:
+            if rev > r.rev:
+                keep.append((rev, fut))
+            elif not fut.done():
+                fut.set_result(Latch(rev, ms))
+        self._waiters = keep
+
+    def refuse(self, rev: int, err: Exception) -> list[Question] | None:
+        """The server refused revision ``rev``: it keeps the previous one.
+        Returns the questions now current, or None if ``rev`` is unknown. The
+        number is never used again, so a server can tell the next set from the
+        refused one."""
+        if not any(r.rev == rev for r in self._revs):
+            return None
+        self._revs = [r for r in self._revs if r.rev != rev]
+        self._reject(lambda r: r == rev, err)
+        return self.current if self._revs else None
+
+    def close(self, err: Exception) -> None:
+        """The session closed: pending latches fail."""
+        self._reject(lambda _r: True, err)
+
+    def _reject(self, which: Callable[[int], bool], err: Exception) -> None:
+        keep = []
+        for rev, fut in self._waiters:
+            if not which(rev):
+                keep.append((rev, fut))
+            elif not fut.done():
+                fut.set_exception(err)
+        self._waiters = keep
+
+
+def _rev_of(ev: Mapping[str, Any]) -> int | None:
+    rev = ev.get("rev")
+    return rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+
+
 class WaveAssembler:
     """Accumulates ``sense.decision`` lines into complete waves.
 
-    A line for a qid already in the accumulator ends the previous wave; a
-    ``sense.wave`` boundary line flushes explicitly; turn end flushes.
-    Incomplete waves raise :class:`ProtocolError` (never silently defaulted).
+    A line for a qid already in the accumulator, or of another revision, ends
+    the previous wave; a ``sense.wave`` boundary line flushes explicitly; turn
+    end flushes. Visual and point wave lines (``"wave": "visual"`` /
+    ``"point"``, protocol §6.5, §6.6) assemble apart. Those waves, and any wave
+    tagged with its ``rev``, flush the moment they answer their whole set. Each
+    wave decodes against the question-set revision it answers
+    (:class:`QuestionRevisions`); an incomplete wave raises
+    :class:`ProtocolError` (never silently defaulted).
     """
 
-    def __init__(self, questions: Iterable[Question], wave_id_start: int = 0) -> None:
-        self.questions = list(questions)
-        self.qids = [q.name for q in self.questions]
+    def __init__(self, questions: Iterable[Question] | QuestionRevisions, wave_id_start: int = 0) -> None:
+        self.revisions = questions if isinstance(questions, QuestionRevisions) else QuestionRevisions(questions)
         self.next_wave_id = wave_id_start
         self.on_decision: Callable[[], None] | None = None
-        self._acc: dict[str, dict[str, Any]] = {}
+        #: Called with the revision and the reason when the server refuses a question change (protocol §2.1).
+        self.on_refused: Callable[[int | None, str | None], None] | None = None
+        #: The waves being assembled, by kind.
+        self._acc: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in WAVE_KINDS}
+        #: The ``rev`` tag of each wave being assembled, when the server sends one.
+        self._acc_rev: dict[str, int | None] = dict.fromkeys(WAVE_KINDS)
 
     def feed_line(self, line: str) -> Wave | None:
         """Feed one text-delta line; returns a completed wave or None."""
@@ -815,12 +1105,18 @@ class WaveAssembler:
 
     def feed_event(self, ev: Mapping[str, Any]) -> Wave | None:
         name = ev.get("event")
+        if name == "sense.questions":
+            if self.on_refused is not None:
+                self.on_refused(_rev_of(ev), ev.get("error"))
+            return None
+        tag = ev.get("wave")
+        kind = tag if tag in ("visual", "point") else "audio"
         if name == "sense.wave":
             # Prefer the server's wave id when the boundary supplies one.
             boundary = ev.get("wave_id", ev.get("seq"))
             if isinstance(boundary, int):
                 self.next_wave_id = max(self.next_wave_id, boundary)
-            return self.flush()
+            return self.flush(_rev_of(ev), kind)
         if name != "sense.decision":
             # Tolerate decision lines that omit the event name but carry the
             # answer shape (older lanes).
@@ -830,26 +1126,40 @@ class WaveAssembler:
         if not qid:
             return None
         qid = str(qid)
+        rev = _rev_of(ev)
         flushed = None
-        if qid in self._acc:
-            flushed = self.flush()  # repeat qid => previous wave ended
-        self._acc[qid] = dict(ev)
+        if qid in self._acc[kind] or self._acc_rev[kind] != rev:
+            # A repeated qid, or another revision's line: the previous wave ended.
+            flushed = self.flush(kind=kind)
+        self._acc[kind][qid] = dict(ev)
+        self._acc_rev[kind] = rev
         if self.on_decision is not None:
             self.on_decision()
-        return flushed
+        return self._flush_complete(kind) if flushed is None else flushed
 
-    def flush(self) -> Wave | None:
-        """Flush the accumulator as a wave; incomplete waves raise."""
-        acc = self._acc
-        self._acc = {}
+    def _flush_complete(self, kind: str) -> Wave | None:
+        """Deliver a wave the moment it answers its whole set. An untagged audio
+        wave ends only at the next one's first line: a server that sends no
+        ``rev`` may answer the video questions on it too."""
+        acc = self._acc[kind]
+        sent = self.revisions.sent(self._acc_rev[kind])
+        if sent is None:
+            if kind == "audio":
+                return None
+            sent = self.revisions.current
+        due = wave_sets(sent, kind)[-1]
+        return self.flush(kind=kind) if len(due) == len(acc) and all(q.name in acc for q in due) else None
+
+    def flush(self, boundary_rev: int | None = None, kind: str = "audio") -> Wave | None:
+        """Flush one accumulator as a wave (its :data:`WAVE_KINDS` kind);
+        ``boundary_rev`` is the revision its ``sense.wave`` boundary carried.
+        Incomplete waves raise."""
+        acc = self._acc[kind]
+        tag = self._acc_rev[kind] if self._acc_rev[kind] is not None else boundary_rev
+        self._acc[kind] = {}
+        self._acc_rev[kind] = None
         if not acc:
             return None
-        missing = [qid for qid in self.qids if qid not in acc]
-        if missing:
-            raise ProtocolError(
-                f"incomplete wave: missing answer(s) for {missing}"
-                f" (got {sorted(acc)}); null results are unacceptable"
-            )
         wave_id = self.next_wave_id
         self.next_wave_id += 1
         first = next(iter(acc.values()))
@@ -861,19 +1171,19 @@ class WaveAssembler:
         except (TypeError, ValueError, OverflowError):
             t_ms = 0
         results = {}
-        for q in self.questions:
-            ev = acc[q.name]
-            results[q.name] = {
-                "kind": q.kind.value,
+        for qid, ev in acc.items():
+            # Pass the raw values: from_wire maps absent/null probabilities to
+            # {} and rejects other non-objects ([] , "", 0), matching Wave.decode.
+            results[qid] = {
                 "choice": ev.get("choice"),
-                # Pass the raw value: from_wire maps absent/null to {} and
-                # rejects other non-objects ([] , "", 0), matching Wave.decode.
                 "probabilities": ev.get("probabilities"),
                 "confidence": ev.get("confidence"),
             }
             if ev.get("score") is not None:
-                results[q.name]["score"] = ev["score"]
-        return Wave.decode(self.questions, {"wave_id": wave_id, "t_ms": t_ms, "results": results})
+                results[qid]["score"] = ev["score"]
+            if kind == "point":
+                results[qid] |= {k: ev.get(k) for k in ("point", "bbox", "visible", "instructions", "media_ref")}
+        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag, kind=kind)
 
 
 # ---------------------------------------------------------------------------
@@ -896,6 +1206,20 @@ class WhenHandle:
             self._ctx._whens.remove(self._entry)
         except ValueError:
             pass
+
+
+class WaveHandle:
+    """Cancellable registration for :meth:`Context.on_wave`."""
+
+    __slots__ = ("_ctx", "_entry")
+
+    def __init__(self, ctx: Context, entry: tuple) -> None:
+        self._ctx = ctx
+        self._entry = entry
+
+    def cancel(self) -> None:
+        # Identity, not equality: the same handler may be subscribed twice.
+        self._ctx._on_wave = [e for e in self._ctx._on_wave if e is not self._entry]
 
 
 class Context:
@@ -942,6 +1266,10 @@ class Context:
                 continue
             try:
                 now = bool(entry["pred"](wave))
+            except _NoResult:
+                # The wave does not carry a question the predicate reads (a
+                # wave of the other set, §6.5): no answer here, keep the edge.
+                continue
             except Exception:
                 # An application predicate that raises (e.g. it reads an
                 # option the server omitted) must not end the session;
@@ -1001,8 +1329,14 @@ class Context:
         self._whens.append(entry)
         return WhenHandle(self, entry)
 
-    def on_wave(self, handler: Callable[[Context], None], *, source: str | None = None) -> None:
-        self._on_wave.append((handler, source))
+    def on_wave(
+        self, handler: Callable[[Context], None], *, source: str | None = None
+    ) -> WaveHandle:
+        """Call ``handler(ctx)`` on every wave (of ``source`` only, when given).
+        Returns a handle whose ``cancel()`` unsubscribes it."""
+        entry = (handler, source)
+        self._on_wave.append(entry)
+        return WaveHandle(self, entry)
 
     def get(self, question: Question | str, *, source: str | None = None) -> Result | None:
         w = self.latest(source)

@@ -1,0 +1,112 @@
+{
+  "about": "Plan lines (grammar rev 9). Each case: src parses to line and formats to text (text parses back to line); error cases do not parse. Error messages are not compared.",
+  "cases": [
+    { "src": "c 12", "line": { "op": "c", "target": { "ref": 12 } }, "text": "c 12" },
+    { "src": "c   link \"412 comments\"", "line": { "op": "c", "target": { "role": "link", "name": "412 comments" } }, "text": "c link \"412 comments\"" },
+    { "src": "c Link /\\d+ comments/", "line": { "op": "c", "target": { "role": "link", "name": "/\\d+ comments/" } }, "text": "c link /\\d+ comments/" },
+    { "src": "c 120,48", "line": { "op": "c", "target": { "x": 120, "y": 48 } }, "text": "c 120,48" },
+    { "src": "f combobox \"To\" \"andrew@example.com\"", "line": { "op": "f", "target": { "role": "combobox", "name": "To" }, "text": "andrew@example.com" }, "text": "f combobox \"To\" \"andrew@example.com\"" },
+    { "src": "f 5 \"\"", "line": { "op": "f", "target": { "ref": 5 }, "text": "" }, "text": "f 5 \"\"" },
+    { "src": "f textbox \u201cSubject\u201d Lunch on Friday", "line": { "op": "f", "target": { "role": "textbox", "name": "Subject" }, "text": "Lunch on Friday" }, "text": "f textbox \"Subject\" \"Lunch on Friday\"" },
+    { "src": "t \"line one\\nline \\\"two\\\"\"", "line": { "op": "t", "text": "line one\nline \"two\"" }, "text": "t \"line one\\nline \\\"two\\\"\"" },
+    { "src": "t hello world", "line": { "op": "t", "text": "hello world" }, "text": "t \"hello world\"" },
+    { "src": "k Control+a Delete", "line": { "op": "k", "keys": ["Control+a", "Delete"] }, "text": "k Control+a Delete" },
+    { "src": "k Control++", "line": { "op": "k", "keys": ["Control++"] }, "text": "k Control++" },
+    { "src": "go news.ycombinator.com", "line": { "op": "go", "url": "https://news.ycombinator.com/" }, "text": "go https://news.ycombinator.com/" },
+    { "src": "go https://mail.google.com/mail/u/0/#inbox", "line": { "op": "go", "url": "https://mail.google.com/mail/u/0/#inbox" }, "text": "go https://mail.google.com/mail/u/0/#inbox" },
+    { "src": "go BACK", "line": { "op": "go", "url": "back" }, "text": "go back" },
+    { "src": "s down", "line": { "op": "s", "dir": "down" }, "text": "s down" },
+    { "src": "drag 3 10,20", "line": { "op": "drag", "from": { "ref": 3 }, "to": { "x": 10, "y": 20 } }, "text": "drag 3 10,20" },
+    { "src": "w", "line": { "op": "w" }, "text": "w" },
+    { "src": "confirm \"Send the email to Andrew?\"", "line": { "op": "confirm", "question": "Send the email to Andrew?" }, "text": "confirm \"Send the email to Andrew?\"" },
+    { "src": "look \"Is the draft open?\"", "line": { "op": "look", "kind": "noul", "question": "Is the draft open?" }, "text": "look \"Is the draft open?\"" },
+    { "src": "look \"Which tab is open?\" inbox | sent|drafts", "line": { "op": "look", "kind": "choice", "question": "Which tab is open?", "options": ["inbox", "sent", "drafts"] }, "text": "look \"Which tab is open?\" inbox|sent|drafts" },
+    { "src": "look \"How full is the inbox?\" empty<some<full", "line": { "op": "look", "kind": "score", "question": "How full is the inbox?", "options": ["empty", "some", "full"] }, "text": "look \"How full is the inbox?\" empty<some<full" },
+    { "src": "dx \"open the settings\"", "line": { "op": "dx", "instruction": "open the settings" }, "text": "dx \"open the settings\"" },
+    { "src": "say \"One moment.\"", "line": { "op": "say", "text": "One moment." }, "text": "say \"One moment.\"" },
+    { "src": "esc \"needs a password\"", "line": { "op": "esc", "reason": "needs a password" }, "text": "esc \"needs a password\"" },
+    { "src": "? What is the order number?", "line": { "op": "ask", "question": "What is the order number?" }, "text": "? What is the order number?" },
+    { "src": "?\"Which account?\"", "line": { "op": "ask", "question": "Which account?" }, "text": "? Which account?" },
+    { "src": "done", "line": { "op": "done" }, "text": "done" },
+    { "src": "off login_watch", "line": { "op": "off", "id": "login_watch" }, "text": "off login_watch" },
+    { "src": "off \"inbox open\"", "line": { "op": "off", "state": "inbox open" }, "text": "off \"inbox open\"" },
+    { "src": "at \"hn front page\"", "line": { "op": "at", "state": "hn front page" }, "text": "at \"hn front page\"" },
+    { "src": "go news.ycombinator.com -> \"hn front page\"", "line": { "op": "go", "url": "https://news.ycombinator.com/", "enter": "hn front page" }, "text": "go https://news.ycombinator.com/ -> \"hn front page\"" },
+    { "src": "c button \"Compose\" -> \"compose opening\"", "line": { "op": "c", "target": { "role": "button", "name": "Compose" }, "enter": "compose opening" }, "text": "c button \"Compose\" -> \"compose opening\"" },
+    { "src": "t a -> b", "line": { "op": "t", "text": "a -> b" }, "text": "t \"a -> b\"" },
+    { "src": "say \"go -> \\\"there\\\"\"", "line": { "op": "say", "text": "go -> \"there\"" }, "text": "say \"go -> \\\"there\\\"\"" },
+    {
+      "src": "in \"hn front page\" when has link /\\d+ comments/ : c link /\\d+ comments/ -> \"story comments\"",
+      "line": { "op": "in", "from": "hn front page", "when": { "kind": "has", "role": "link", "name": "/\\d+ comments/" }, "program": ["c link /\\d+ comments/"], "to": { "state": "story comments" } },
+      "text": "in \"hn front page\" when has link /\\d+ comments/ : c link /\\d+ comments/ -> \"story comments\""
+    },
+    {
+      "src": "in \"story comments\" when url \"/item?id=\" : -> done",
+      "line": { "op": "in", "from": "story comments", "when": { "kind": "url", "text": "/item?id=" }, "program": [], "to": "done" },
+      "text": "in \"story comments\" when url \"/item?id=\" : -> done"
+    },
+    {
+      "src": "in any! when said \"Is the caller asking to stop?\" : -> stopped",
+      "line": { "op": "in", "from": null, "interrupt": true, "when": { "kind": "said", "question": "Is the caller asking to stop?" }, "program": [], "to": "stopped" },
+      "text": "in any! when said \"Is the caller asking to stop?\" : -> stopped"
+    },
+    {
+      "src": "in any when \"Is a sign-in form covering the page?\" : say \"Please sign in.\"; w -> \"signing in\"",
+      "line": { "op": "in", "from": null, "when": { "kind": "sense", "question": "Is a sign-in form covering the page?" }, "program": ["say \"Please sign in.\"", "w"], "to": { "state": "signing in" } },
+      "text": "in any when \"Is a sign-in form covering the page?\" : say \"Please sign in.\"; w -> \"signing in\""
+    },
+    {
+      "src": "in \"signing in\" when url \"mail.google.com\":->back",
+      "line": { "op": "in", "from": "signing in", "when": { "kind": "url", "text": "mail.google.com" }, "program": [], "to": "back" },
+      "text": "in \"signing in\" when url \"mail.google.com\" : -> back"
+    },
+    {
+      "src": "in \"compose opening\" when has combobox \"To\" = \"\" : f combobox \"To\" \"a; b -> c\"; f textbox \"Subject\" \"Lunch\" -> \"draft ready\"",
+      "line": { "op": "in", "from": "compose opening", "when": { "kind": "has", "role": "combobox", "name": "To", "value": "" }, "program": ["f combobox \"To\" \"a; b -> c\"", "f textbox \"Subject\" \"Lunch\""], "to": { "state": "draft ready" } },
+      "text": "in \"compose opening\" when has combobox \"To\" = \"\" : f combobox \"To\" \"a; b -> c\"; f textbox \"Subject\" \"Lunch\" -> \"draft ready\""
+    },
+    {
+      "src": "in \"opening gmail\" : c button \"Accept all\" -> \"opening gmail\"",
+      "line": { "op": "in", "from": "opening gmail", "program": ["c button \"Accept all\""], "to": { "state": "opening gmail" } },
+      "text": "in \"opening gmail\" : c button \"Accept all\" -> \"opening gmail\""
+    },
+    {
+      "src": "in \"waiting\" when after 1.5s : say \"Still loading.\" -> \"waiting\"",
+      "line": { "op": "in", "from": "waiting", "when": { "kind": "after", "seconds": 1.5 }, "program": ["say \"Still loading.\""], "to": { "state": "waiting" } },
+      "text": "in \"waiting\" when after 1.5s : say \"Still loading.\" -> \"waiting\""
+    },
+    {
+      "src": "in \"waiting\" when after 3s : -> stopped",
+      "line": { "op": "in", "from": "waiting", "when": { "kind": "after", "seconds": 3 }, "program": [], "to": "stopped" },
+      "text": "in \"waiting\" when after 3s : -> stopped"
+    },
+    { "src": "", "error": true },
+    { "src": "Let me open the inbox first.", "error": true },
+    { "src": "c", "error": true },
+    { "src": "c link", "error": true },
+    { "src": "c link /[/", "error": true },
+    { "src": "t \"unclosed", "error": true },
+    { "src": "k", "error": true },
+    { "src": "k Control+", "error": true },
+    { "src": "go ftp://example.com", "error": true },
+    { "src": "s left", "error": true },
+    { "src": "look \"q\" a|b<c", "error": true },
+    { "src": "at inbox", "error": true },
+    { "src": "off Inbox", "error": true },
+    { "src": "c 3 extra", "error": true },
+    { "src": "in inbox : -> done", "error": true },
+    { "src": "in \"a\" -> done", "error": true },
+    { "src": "in \"a\" when : -> done", "error": true },
+    { "src": "in \"a\" when sees \"x\" : -> done", "error": true },
+    { "src": "in \"a\" when after 0s : -> done", "error": true },
+    { "src": "in \"a\" when after 2 : -> done", "error": true },
+    { "src": "in \"a\" : c 3", "error": true },
+    { "src": "in \"a\" : -> elsewhere", "error": true },
+    { "src": "in \"a\" : done -> \"b\"", "error": true },
+    { "src": "in \"a\" : at \"b\" -> \"c\"", "error": true },
+    { "src": "in \"a\" : bogus -> \"b\"", "error": true },
+    { "src": "in \"\" : -> done", "error": true },
+    { "src": "w -> \"b\"", "error": true },
+    { "src": "done -> \"b\"", "error": true }
+  ]
+}

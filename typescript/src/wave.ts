@@ -1,31 +1,54 @@
 /** Wave + results: the decoded answer set for one cadence tick (protocol §6). */
-import type { Question } from "./question.ts";
+import type { Question, QuestionKind } from "./question.ts";
 import { ProtocolError } from "./errors.ts";
+
+/** Where a point question points (protocol §6.6). Coordinates are fractions of the frame from its top left; on a
+ * frame that is not 16:9 the model also sees the padding around it, so one can fall just outside 0..1. */
+export interface PointAnswer {
+  readonly x: number;
+  readonly y: number;
+  /** The element's box: left, top, right, bottom. */
+  readonly bbox: readonly [number, number, number, number];
+  /** P(the target is on the screen), when the server scores it. */
+  readonly visible: number | null;
+  /** The instruction this answers. */
+  readonly target: string;
+  /** The frame this answers: the sha1 (hex) of its JPEG bytes as sent. */
+  readonly frame: string;
+}
 
 /** One question's answer in a wave. */
 export class Result {
   readonly id: string;
-  readonly kind: "noul" | "choice" | "score";
+  readonly kind: QuestionKind;
   readonly waveId: number;
-  /** noul: boolean; choice: top option name; score: expected ordinal Σi·p. */
+  /** noul: boolean; choice: top option name; score: expected ordinal Σi·p; point: the confidence. */
   readonly value: boolean | string | number;
   /** noul: P(true); choice: P(top); score: P(top level). */
   readonly p: number;
   readonly confidence: number;
   /** Label-keyed probabilities (score: level names). */
   readonly distribution: Record<string, number>;
-  /** argmax label ("true"/"false" for noul, option name, level name). */
+  /** Text-head output and its member revision, when this is a text result. */
+  readonly text?: string;
+  readonly textRev?: number;
+  /** argmax label ("true"/"false" for noul, option name, level name); "" for a point. */
   readonly top: string;
+  /** Where a point question points, when this is a point result. */
+  readonly point?: PointAnswer;
 
   constructor(init: {
     id: string;
-    kind: "noul" | "choice" | "score";
+    kind: QuestionKind;
     waveId: number;
     value: boolean | string | number;
     p: number;
     confidence: number;
     distribution: Record<string, number>;
     top: string;
+    text?: string;
+    textRev?: number;
+    point?: PointAnswer;
   }) {
     this.id = init.id;
     this.kind = init.kind;
@@ -35,6 +58,9 @@ export class Result {
     this.confidence = init.confidence;
     this.distribution = init.distribution;
     this.top = init.top;
+    this.text = init.text;
+    this.textRev = init.textRev;
+    this.point = init.point;
   }
 
   pOption(name: string): number {
@@ -189,15 +215,20 @@ function prob(v: unknown, what: string): number {
   return n;
 }
 
+/** The wire fields the kinds read, each checked where it is used. */
+type WireAnswer = Partial<
+  Record<"choice" | "probabilities" | "confidence" | "noul" | "text" | "text_rev" | "point" | "bbox" | "visible" | "instructions" | "media_ref", unknown>
+>;
+
 function decodeAnswerEnvelope(q: Question, ans: unknown): {
-  a: { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown };
+  a: WireAnswer;
   probs: Record<string, number>;
   confidence: number;
 } {
   if (typeof ans !== "object" || ans === null || Array.isArray(ans)) {
     throw new ProtocolError("protocol", `answer for "${q.name}" must be an object`);
   }
-  const a = ans as { choice?: unknown; probabilities?: unknown; confidence?: unknown; noul?: unknown };
+  const a = ans as WireAnswer;
   // A skipped answer is a protocol error, never a silent zero (Python parity).
   if (a.confidence === undefined || a.confidence === null) {
     throw new ProtocolError("missing_answer", `null answer for question "${q.name}"`);
@@ -274,8 +305,68 @@ function decodeChoiceResult(
   });
 }
 
+function decodeTextResult(
+  q: Question,
+  a: { text?: unknown; text_rev?: unknown },
+  confidence: number,
+  waveId: number,
+): Result {
+  if (typeof a.text !== "string" || a.text.trim() === "") {
+    throw new ProtocolError("protocol", `text answer for "${q.name}" has no text`);
+  }
+  const textRev = finite(a.text_rev, `text_rev for "${q.name}"`);
+  if (!Number.isInteger(textRev) || textRev < 0) {
+    throw new ProtocolError("protocol", `text_rev for "${q.name}" is not a non-negative integer`);
+  }
+  return new Result({
+    id: q.name,
+    kind: "text",
+    waveId,
+    value: a.text,
+    p: confidence,
+    confidence,
+    distribution: {},
+    top: a.text,
+    text: a.text,
+    textRev,
+  });
+}
+
+/** An array of `n` finite numbers. */
+function numbers(v: unknown, n: number, what: string): number[] {
+  if (!Array.isArray(v) || v.length !== n) throw new ProtocolError("protocol", `${what} is not ${n} numbers: ${JSON.stringify(v)}`);
+  return v.map((x) => finite(x, what));
+}
+
+function decodePointResult(q: Question, a: WireAnswer, confidence: number, waveId: number): Result {
+  if (typeof a.instructions !== "string" || typeof a.media_ref !== "string") {
+    throw new ProtocolError("protocol", `point answer for "${q.name}" does not name its target and frame`);
+  }
+  const [x, y] = numbers(a.point, 2, `point for "${q.name}"`) as [number, number];
+  return new Result({
+    id: q.name,
+    kind: "point",
+    waveId,
+    value: confidence,
+    p: confidence,
+    confidence,
+    distribution: {},
+    top: "",
+    point: {
+      x,
+      y,
+      bbox: numbers(a.bbox, 4, `bbox for "${q.name}"`) as [number, number, number, number],
+      visible: a.visible === undefined || a.visible === null ? null : prob(a.visible, `visible for "${q.name}"`),
+      target: a.instructions,
+      frame: a.media_ref,
+    },
+  });
+}
+
 function decodeResult(q: Question, ans: unknown, waveId: number): Result {
   const { a, probs, confidence } = decodeAnswerEnvelope(q, ans);
+  if (q.kind === "text") return decodeTextResult(q, a, confidence, waveId);
+  if (q.kind === "point") return decodePointResult(q, a, confidence, waveId);
   if (q.kind === "noul") {
     return decodeNoulResult(q, a, probs, confidence, waveId);
   }

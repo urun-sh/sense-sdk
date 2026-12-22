@@ -1,6 +1,6 @@
 [project]
 name = "urun-sense"
-version = "0.2.10"
+version = "0.2.14"
 description = "Python SDK for the Sense realtime decision protocol"
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ dependencies = [
     # QUIC (WebTransport) and WebRTC ship with the base install: `pip install
     # urun-sense` must be able to dial every transport (auto order quic ->
     # webrtc -> ws) with no extras.
-    "aioquic>=1.2",
+    "aioquic>=1.9.3",
     "msgpack>=1.0",
     "aiortc>=1.9",
 ]
@@ -21,6 +21,11 @@ dependencies = [
 [project.optional-dependencies]
 # Everything the shipped cheese demo needs beyond the SDK itself.
 demo = ["rich>=13", 'sounddevice>=0.5; sys_platform != "linux"']
+# The `sense run` Playwright executor (then: playwright install chromium).
+browser = ["playwright>=1.40"]
+
+[project.scripts]
+sense = "sense.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/urun-sh/sense-sdk"

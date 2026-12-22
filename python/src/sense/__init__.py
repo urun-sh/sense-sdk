@@ -15,17 +15,71 @@ from typing import Any
 
 from ._core import (
     Context,
+    Latch,
     OutOfCreditsError,
+    PointAnswer,
     Predicate,
     ProtocolError,
     Question,
     QuestionKind,
+    QuestionRevisions,
     Result,
     Score,
     SessionEvent,
     Wave,
     session_event,
 )
+from ._interpreter import (
+    CONFIRM_GATE,
+    ActResult,
+    Executor,
+    Interpreter,
+    InterpreterOptions,
+    dry_run_executor,
+    noop_executor,
+    question_name,
+)
+from ._lines import (
+    GO_BACK,
+    MAX_TEXT,
+    LineSplitter,
+    fill_slots,
+    format_line,
+    format_to,
+    format_when,
+    is_pattern,
+    name_pattern,
+    parse_line,
+)
+from ._machine import (
+    MISS_MS,
+    POLL_MS,
+    STABLE_WAVES,
+    ActionContext,
+    AfterGuard,
+    AfterLeaf,
+    CheckGuard,
+    CheckLeaf,
+    CoreGroup,
+    CoreSpec,
+    CoreTransition,
+    GroupGuard,
+    Machine,
+    MachineCore,
+    MachineOptions,
+    Outcome,
+    SenseGuard,
+    SenseLeaf,
+    after,
+    all_,
+    any_,
+    check,
+    describe_event,
+    heard,
+    not_,
+    seen,
+)
+from ._playwright import playwright_executor
 from ._session import (
     AttachHandle,
     SenseUnavailable,
@@ -34,22 +88,70 @@ from ._session import (
 from ._transport import QuicWire, TransportFailed
 
 __all__ = [
+    "CONFIRM_GATE",
+    "GO_BACK",
+    "MAX_TEXT",
+    "MISS_MS",
+    "POLL_MS",
+    "STABLE_WAVES",
+    "ActResult",
+    "ActionContext",
+    "AfterGuard",
+    "AfterLeaf",
     "AttachHandle",
+    "CheckGuard",
+    "CheckLeaf",
     "Context",
+    "CoreGroup",
+    "CoreSpec",
+    "CoreTransition",
+    "Executor",
+    "GroupGuard",
+    "Interpreter",
+    "InterpreterOptions",
+    "Latch",
+    "LineSplitter",
+    "Machine",
+    "MachineCore",
+    "MachineOptions",
     "OutOfCreditsError",
+    "Outcome",
+    "PointAnswer",
     "Predicate",
     "ProtocolError",
     "Question",
     "QuestionKind",
+    "QuestionRevisions",
     "QuicWire",
     "Result",
     "Score",
     "Sense",
+    "SenseGuard",
+    "SenseLeaf",
     "SenseUnavailable",
     "Session",
     "SessionEvent",
     "TransportFailed",
     "Wave",
+    "after",
+    "all_",
+    "any_",
+    "check",
+    "describe_event",
+    "dry_run_executor",
+    "fill_slots",
+    "format_line",
+    "format_to",
+    "format_when",
+    "heard",
+    "is_pattern",
+    "name_pattern",
+    "not_",
+    "noop_executor",
+    "parse_line",
+    "playwright_executor",
+    "question_name",
+    "seen",
     "session_event",
 ]
 
@@ -90,6 +192,7 @@ class Sense:
         transport: str = "auto",
         *,
         allow_insecure: bool = False,
+        params: Any = None,
     ) -> None:
         self._kw = {
             "api_key": api_key,
@@ -98,6 +201,7 @@ class Sense:
             "hz": hz,
             "transport": transport,
             "allow_insecure": allow_insecure,
+            "params": params,
         }
         self._session: Session | None = None
 
@@ -107,26 +211,32 @@ class Sense:
         return self._session
 
     def noul(
-        self, name: str, *, instructions: str, criteria: Any = None
+        self, name: str, *, instructions: str, criteria: Any = None, modality: str | None = None
     ) -> Question:
         """A binary question. ``criteria`` is optional: Jev's
-        ``{"true": desc, "false": desc}`` descriptions."""
+        ``{"true": desc, "false": desc}`` descriptions. ``modality="video"``
+        answers it on the per-frame visual waves (protocol §6.5)."""
         return self._s()._register(
-            Question(name=name, kind=QuestionKind.NOUL, instructions=instructions, criteria=criteria)
+            Question(name=name, kind=QuestionKind.NOUL, instructions=instructions, criteria=criteria, modality=modality)
         )
 
-    def choice(self, name: str, *, instructions: str, criteria: Any) -> Question:
+    def choice(self, name: str, *, instructions: str, criteria: Any, modality: str | None = None) -> Question:
         """An n-way choice: ``criteria`` is the name -> description map."""
         return self._s()._register(
-            Question(name=name, kind=QuestionKind.CHOICE, instructions=instructions, criteria=criteria)
+            Question(name=name, kind=QuestionKind.CHOICE, instructions=instructions, criteria=criteria, modality=modality)
         )
 
-    def score(self, name: str, *, instructions: str, criteria: Any) -> Question:
+    def score(self, name: str, *, instructions: str, criteria: Any, modality: str | None = None) -> Question:
         """An ordinal score: ``criteria`` is Jev's ordered array of level
         descriptions, low end first (2..10)."""
         return self._s()._register(
-            Question(name=name, kind=QuestionKind.SCORE, instructions=instructions, criteria=criteria)
+            Question(name=name, kind=QuestionKind.SCORE, instructions=instructions, criteria=criteria, modality=modality)
         )
+
+    def point(self, name: str, *, instructions: str) -> Question:
+        """Where on the newest video frame is the thing ``instructions``
+        names? :meth:`Session.point_at` names another (protocol §6.6)."""
+        return self._s()._register(Question(name=name, kind=QuestionKind.POINT, instructions=instructions))
 
     def when(
         self, pred: Predicate, handler: Callable | None = None, *, source: str | None = None

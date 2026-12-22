@@ -5,11 +5,16 @@ import { checkBaseUrl, connectWire, DialRefused } from "./transport.ts";
 import type { Transport, Wire, WireDialer } from "./transport.ts";
 import { Question, instructionsEnvelope } from "./question.ts";
 import { Wave } from "./wave.ts";
+import { QuestionRevisions, waveSets, type Latch, type WaveKind } from "./revisions.ts";
 import { Context } from "./context.ts";
 import { OutOfCreditsError, ProtocolError, errMessage } from "./errors.ts";
 
 const MAX_FRAME_BYTES = 256_000;
 const TURN_TOKEN_BUDGET = 250_000;
+/** Error codes that need no handling: the SDK carries on (protocol §5.1, §7). */
+const BENIGN_ERROR_CODES = new Set<unknown>(["empty_buffer", "audio_input_transcript_unavailable"]);
+/** How long a reopen waits for a `response.cancel` to settle before trying anyway. */
+const CANCEL_SETTLE_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
 const MAX_DIALS = 600;
 
@@ -22,12 +27,46 @@ const RESPONSE_TERMINALS: Record<string, true> = {
   "response.cancelled": true,
   "response.incomplete": true,
 };
+/** Session info events: they carry the server's capabilities. */
+const SESSION_INFO: Record<string, true> = { "session.created": true, "session.updated": true };
+
+/** A decision, wave-boundary or question-refusal line of the text stream (protocol §2.1, §6.3), parsed, with its revision. */
+function decisionEvent(line: string): { ev: Record<string, unknown>; rev: number | undefined } | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  if (!/"sense\.(wave|decision|questions)"/.test(trimmed)) return undefined;
+  let ev: Record<string, unknown>;
+  try {
+    ev = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  return { ev, rev: typeof ev.rev === "number" && Number.isInteger(ev.rev) ? ev.rev : undefined };
+}
+
+/** A decision's MEDIA timestamp (protocol §6). audio_t_ms IS that position on every seat since 2026-11-05; older
+ * seats stamped per-wave COMPUTE time in t_ms — prefer the position. */
+function mediaTime(ev: Record<string, unknown>): number | undefined {
+  if (typeof ev.audio_t_ms === "number") return ev.audio_t_ms;
+  return typeof ev.t_ms === "number" ? ev.t_ms : undefined;
+}
+
+/** One wave being assembled: its decision lines by question, the `rev` tag the server sent, its media time. */
+interface Assembly {
+  answers: Map<string, Record<string, unknown>>;
+  rev: number | undefined;
+  tMs: number;
+}
+
 /** Waves held for run()/waves() consumers; the oldest is dropped beyond this
  * so an app that only uses onWave/when cannot grow memory without bound. */
 const MAX_QUEUED_WAVES = 512;
 /** Per named audio source, chunks held client-side (~60 s of 40 ms chunks);
  * the oldest is dropped beyond this (Python parity). */
 const MAX_PENDING_AUDIO_CHUNKS = 1500;
+/** Without live question changes, a removal waits this long for an add to ride
+ * with, so it costs no blind window of its own (protocol §2.1). */
+const REMOVE_DELAY_MS = 3_000;
 
 /** Explicit presence (owner GO 2026-11-16, hub-primary): the proxy holds a
  * pooled seat only while the client says it is present. The signal is the
@@ -108,6 +147,11 @@ export interface SessionOptions {
   /** Permit a plaintext http:// or ws:// baseUrl on a non-loopback host. The
    * API key is then sent unencrypted; only use this on a trusted network. */
   allowInsecure?: boolean;
+  /** The model's own session settings (`session.params`, protocol §2), sent
+   * with every `session.update`; the server validates them against the
+   * model's advertised params_schema. Sense: `{ visual_frames: 1 }` answers
+   * video questions on every wave from the newest changed frame (§6.5). */
+  params?: Record<string, unknown>;
   /** @internal test seam: override the wire dialer. */
   wireFactory?: WireDialer;
 }
@@ -140,6 +184,7 @@ export class Session {
   readonly model: string;
   readonly hz: number;
   readonly transport: Transport;
+  readonly params?: Record<string, unknown>;
   readonly context = new Context(this);
   readonly stats = { waves: 0, turns: 0, errors: 0, reconnects: 0, decisions: 0, protocolErrors: 0 };
 
@@ -161,19 +206,45 @@ export class Session {
   private transcript = "";
   private waveQueue: Wave[] = [];
   private waveWaiters: ((w: Wave | null) => void)[] = [];
-  private accumulator = new Map<string, Record<string, unknown>>();
-  private accTMs = 0;
+  /** The waves being assembled (§6.3): audio-cadence, per-frame visual (§6.5) and point (§6.6) lines arrive on one stream. */
+  private readonly assembly: Record<WaveKind, Assembly> = {
+    audio: { answers: new Map(), rev: undefined, tMs: 0 },
+    visual: { answers: new Map(), rev: undefined, tMs: 0 },
+    point: { answers: new Map(), rev: undefined, tMs: 0 },
+  };
   private turnOpen = false;
   private audioPending = false;
   private inputSinceTurn = 0;
   private registry: Question[] = [];
+  /** The question sets sent and not yet seen answered (protocol §2.1). */
+  private readonly qrev = new QuestionRevisions();
+  /** Adds and removals waiting for this tick's revision. */
+  private pendingAdd = new Map<string, Question>();
+  private pendingRemove = new Set<string>();
+  private pendingLatches: ((rev: number) => void)[] = [];
+  private flushQueued = false;
+  private removeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The server's running turn takes a question change (its session info
+   * lists `"questions"` in `input_modalities`, protocol §2.1). */
+  private liveQuestions = false;
+  /** The server's running turn reads a typed user line (its session info
+   * lists `"text"` in `input_modalities`, protocol §5.3). */
+  private liveText = false;
   private eventListeners: ((ev: SessionEvent) => void)[] = [];
   /** The current lane has delivered a wave. */
   private answering = false;
   /** When a lane last ended with no answers since (ms epoch; 0 = none). */
   private laneEndedAt = 0;
-  /** Until when the run loop must not re-open a turn (response_in_progress backoff). */
-  private reopenNotBefore = 0;
+  /** `response.cancel`s sent and not yet settled. The server settles a cancel
+   * only once the in-flight turn unwinds (`response.cancelled` or any other
+   * terminal); a `response.create` before then is refused `response_in_progress`,
+   * so the reopen waits (bounded by `settleDeadline`). */
+  private cancelsPending = 0;
+  /** When the reopen stops waiting for an unsettled cancel (ms epoch). */
+  private settleDeadline = 0;
+  /** A `response.create` was refused: a response is still running, so the
+   * reopen holds for its terminal (bounded by `settleDeadline`), cancel or not. */
+  private awaitingTerminal = false;
   /** Consecutive response_in_progress refusals with no wave in between —
    * ≥3 means the lane is wedged (a cancelled turn the server never settles),
    * not the ordinary cancel race. */
@@ -216,6 +287,7 @@ export class Session {
     this.baseUrl = checkBaseUrl(opts.baseUrl ?? envVar("SENSE_BASE_URL") ?? Session.DEFAULT_BASE_URL, opts.allowInsecure);
     this.model = opts.model ?? Session.DEFAULT_MODEL;
     this.hz = opts.hz ?? Session.DEFAULT_HZ;
+    this.params = opts.params;
     checkHz(this.hz, opts.hz);
     ({ transport: this.transport, wireFactory: this.wireFactory } = wireDefaults(opts));
     for (const q of opts.questions ?? []) this.addQuestionRaw(q);
@@ -238,19 +310,128 @@ export class Session {
     return this.laneEndedAt > 0 ? "reconnecting" : "connecting";
   }
 
-  /** Replace the whole question registry (adds, edits AND removals) and push
-   * the updated instructions envelope as `session.update` (§2: the proxy
-   * latches it and folds it into the per-turn envelope). A mid-turn schema
-   * change takes effect at the NEXT turn open — and a live cadence turn
-   * never ends on its own ("a stream, not a completion") — so this also
-   * barges in FIRST: an envelope sent while a response is streaming wedges
-   * the lane; cancel, then latch the new schema for the reopened turn. */
+  /** Replace the whole question registry (adds, edits AND removals). A server
+   * that takes question changes into its running turn (protocol §2.1) answers
+   * the old set until the wave that answers the new one. Any other server
+   * reads questions only at a turn open, and a live cadence turn never ends
+   * on its own, so there this barges in and re-latches: no waves until the
+   * reopened turn answers. */
   setQuestions(questions: Question[]): void {
     this.touch();
     this.registry = [];
     for (const q of questions) this.addQuestionRaw(q);
+    this.pendingAdd.clear();
+    this.pendingRemove.clear();
+    this.pushRevision();
+  }
+
+  /** Add (or replace, by name) questions without dropping the others. Every
+   * add and remove made in one microtask goes out as one revision, the way
+   * {@link setQuestions} sends it. Resolves at the first wave that answers the
+   * revision carrying them (`ms`: the re-latch cost); rejects if the server
+   * refuses it (`question_invalid`) or the session closes. */
+  addQuestions(questions: Question[]): Promise<Latch> {
+    for (const q of questions) {
+      this.pendingAdd.set(q.name, q);
+      this.pendingRemove.delete(q.name);
+    }
+    const latch = this.waitRevision();
+    this.queueFlush();
+    return latch;
+  }
+
+  addQuestion(question: Question): Promise<Latch> {
+    return this.addQuestions([question]);
+  }
+
+  /** Remove questions by name. A server that takes changes into the running
+   * turn gets the removal this tick; else it waits for the next add or
+   * REMOVE_DELAY_MS (3 s), so it costs no re-latch of its own. Resolves at the
+   * first wave of a revision without them. */
+  removeQuestions(names: string[]): Promise<Latch> {
+    for (const name of names) {
+      this.pendingRemove.add(name);
+      this.pendingAdd.delete(name);
+    }
+    const latch = this.waitRevision();
+    if (this.liveQuestions || this.pendingAdd.size > 0) this.queueFlush();
+    else this.removeTimer ??= setTimeout(() => this.flushQuestions(true), REMOVE_DELAY_MS);
+    return latch;
+  }
+
+  /** The questions the last delivered wave answered (the revision it decoded against). */
+  get answered(): Question[] {
+    return this.qrev.answered.slice();
+  }
+
+  private waitRevision(): Promise<Latch> {
+    const { promise, resolve, reject } = Promise.withResolvers<Latch>();
+    this.pendingLatches.push((rev) => this.qrev.latch(rev).then(resolve, reject));
+    promise.catch(() => {});
+    return promise;
+  }
+
+  private queueFlush(): void {
+    if (this.flushQueued) return;
+    this.flushQueued = true;
+    queueMicrotask(() => this.flushQuestions(false));
+  }
+
+  /** Apply this tick's adds (and removals, when they may go now) as one revision. */
+  private flushQuestions(removeNow: boolean): void {
+    this.flushQueued = false;
+    const removing = removeNow || this.liveQuestions || this.pendingAdd.size > 0;
+    const add = [...this.pendingAdd.values()].filter((q) => !this.sameQuestion(q));
+    this.pendingAdd.clear();
+    const remove = removing ? this.takeRemovals() : [];
+    if (add.length === 0 && remove.length === 0) {
+      // Nothing changes: the latches settle on the revision already out.
+      if (this.pendingRemove.size === 0) this.settleLatches(this.qrev.rev);
+      return;
+    }
+    this.touch();
+    for (const q of add) this.addQuestionRaw(q);
+    this.registry = this.registry.filter((q) => !remove.includes(q.name));
+    this.pushRevision();
+  }
+
+  /** The pending removals of registered questions, taken (the lazy-removal timer cancelled). */
+  private takeRemovals(): string[] {
+    clearTimeout(this.removeTimer ?? undefined);
+    this.removeTimer = null;
+    const out = [...this.pendingRemove].filter((n) => this.registry.some((q) => q.name === n));
+    this.pendingRemove.clear();
+    return out;
+  }
+
+  private sameQuestion(q: Question): boolean {
+    const old = this.registry.find((x) => x.name === q.name);
+    if (!old) return false;
+    const envelope = (x: Question) => JSON.stringify(instructionsEnvelope([x], this.hz).questions[x.name]);
+    return envelope(old) === envelope(q);
+  }
+
+  /** Send the registry as the next revision: into the running turn when the
+   * server takes it there, else a barge-in and a new turn (a live cadence
+   * turn never ends on its own, and an envelope sent mid-response wedges the
+   * lane). An empty set always barges in: no turn runs without questions. */
+  private pushRevision(): void {
+    if (!this.wire) {
+      // No wire: the next dial sends the whole set as a new revision.
+      this.settleLatches(this.qrev.rev + 1);
+      return;
+    }
+    this.settleLatches(this.qrev.commit(this.registry));
+    if (this.liveQuestions && this.registry.length > 0) {
+      this.sendJson({ type: "session.update", session: { params: { questions: this.instructions() } } });
+      return;
+    }
     this.bargeIn();
     this.sendSessionUpdate();
+  }
+
+  private settleLatches(rev: number): void {
+    for (const assign of this.pendingLatches.splice(0)) assign(rev);
   }
 
   private addQuestionRaw(q: Question): Question {
@@ -380,10 +561,45 @@ export class Session {
     else this.transcript += (this.transcript ? "\n" : "") + text;
   }
 
+  /** Typed text for the RUNNING turn, sent now (protocol §5.3). A server whose
+   * session info lists `"text"` in `input_modalities` reads a user
+   * `input_text` item in the turn it is running and keeps it for later turns,
+   * so there is no barge-in and no reopen. Returns false, sending nothing,
+   * when the server has not said so (or the session is not connected): the
+   * caller then queues the text with `emitText` and changes the turn. */
+  appendText(text: string): boolean {
+    if (!this.liveText || this.wire === null || !text) return false;
+    this.touch();
+    this.inputSinceTurn++;
+    this.sendJson({
+      type: "conversation.item.create",
+      item: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+    return true;
+  }
+
+  /** Names what the point questions point at (protocol §6.6), sent now: they answer it on the newest
+   * frame, and on each changed frame after it, until the next call. An answer's `point.target` and
+   * `point.frame` say which instruction and frame it is for. Returns false, sending nothing, when the
+   * running turn does not read typed text (see `appendText`). */
+  pointAt(instruction: string): boolean {
+    const target = instruction.trim().replace(/\s+/g, " ");
+    if (!target) throw new Error("pointAt needs a non-empty instruction");
+    return this.appendText(`[point] ${target}`);
+  }
+
   // ---- wire ---------------------------------------------------------------
 
   private sendJson(obj: unknown): void {
     this.wire?.sendJson(obj);
+  }
+
+  /** The whole set. A server whose running turn takes question changes also gets its revision (protocol §2.1). */
+  private instructions(): string {
+    return JSON.stringify({
+      ...instructionsEnvelope(this.registry, this.hz),
+      ...(this.liveQuestions ? { rev: this.qrev.rev } : {}),
+    });
   }
 
   private sendSessionUpdate(): void {
@@ -392,7 +608,8 @@ export class Session {
       session: {
         model: this.model,
         modalities: ["text"],
-        instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        instructions: this.instructions(),
+        ...(this.params !== undefined ? { params: this.params } : {}),
       },
     });
   }
@@ -417,11 +634,11 @@ export class Session {
     this.sendJson({
       type: "response.create",
       response: {
-        instructions: JSON.stringify(instructionsEnvelope(this.registry, this.hz)),
+        instructions: this.instructions(),
         max_output_tokens: TURN_TOKEN_BUDGET,
       },
     });
-    this.accumulator.clear();
+    for (const a of Object.values(this.assembly)) a.answers.clear();
     this.turnOpen = true;
     this.inputSinceTurn = 0;
     this.stats.turns++;
@@ -433,6 +650,10 @@ export class Session {
     this.touch();
     this.sendJson({ type: "response.cancel" });
     this.turnOpen = false;
+    if (this.wire) {
+      this.cancelsPending++;
+      this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
+    }
   }
 
   /** Connect with the §7 dial policy (503/429 → backoff and redial). @internal
@@ -512,9 +733,16 @@ export class Session {
     this.streamsEnded = false;
     this.wedgeRefusals = 0;
     this.mutedKeepalive.clear(); // new connection: the adapter may speak them now
-    // A fresh server session has no in-flight response: a backoff earned on
-    // the old wire must not delay the first turn on the new one.
-    this.reopenNotBefore = 0;
+    // A fresh server session: it says anew what its running turn takes, gets
+    // the whole set, and no wave of an older revision can still arrive.
+    this.liveQuestions = false;
+    this.liveText = false;
+    for (const a of Object.values(this.assembly)) a.rev = undefined;
+    this.qrev.reset(this.registry);
+    // A fresh server session has no in-flight response: a cancel left
+    // unsettled on the old wire must not delay the first turn on the new one.
+    this.cancelsPending = 0;
+    this.awaitingTerminal = false;
     // Wire-identity guards: RtcWire fires close from two sources (datachannel
     // and peer connection), so a late duplicate close from a replaced wire
     // must not be attributed to the live one.
@@ -619,7 +847,7 @@ export class Session {
       this.transcript = "";
       this.oneShotText = [];
     }
-    this.accumulator.clear();
+    for (const a of Object.values(this.assembly)) a.answers.clear();
     this.stats.reconnects++;
     return healing;
   }
@@ -695,12 +923,23 @@ export class Session {
       // with the socket healthy.
       return type === "response.done" || type === "response.completed";
     }
+    if (SESSION_INFO[type]) this.readCapabilities(msg);
     if (type === "error") {
       // A handled error (benign code, or commit sent) stops here; a mid-turn
       // failure falls through so listeners still see the event.
       return this.onErrorMessage(msg);
     }
     return false;
+  }
+
+  /** A server whose running turn takes a question change, or reads typed
+   * text, says so in its session info (protocol §2.1, §5.3). */
+  private readCapabilities(msg: Record<string, unknown>): void {
+    const session = msg.session;
+    const inputs = session && typeof session === "object" ? (session as Record<string, unknown>).input_modalities : undefined;
+    if (!Array.isArray(inputs)) return;
+    this.liveQuestions = inputs.includes("questions");
+    this.liveText = inputs.includes("text");
   }
 
   /** Wave-assembly debugging, same opt-in as the wire frame log. */
@@ -721,8 +960,14 @@ export class Session {
   }
 
   private onTurnCompleted(): void {
-    this.flushAccumulator();
+    for (const kind of ["audio", "visual", "point"] as const) this.flushAccumulator(undefined, kind);
     this.turnOpen = false;
+    // Every terminal ends the in-flight response, so any pending cancel or
+    // refusal is settled; wake the drive so the reopen does not wait for its
+    // next tick.
+    this.cancelsPending = 0;
+    this.awaitingTerminal = false;
+    this.wakeDrive();
   }
 
   /** Returns true when the error was handled locally and needs no listener dispatch. */
@@ -730,9 +975,15 @@ export class Session {
     const err = msg.error as Record<string, unknown> | undefined;
     const code = err?.code;
     if (code === "unknown_event" && this.onUnknownKeepalive(err)) return true;
+    if (code === "response_cancel_not_active") {
+      // Nothing to cancel, or the cancel is already pending: this one is settled.
+      this.cancelsPending = Math.max(0, this.cancelsPending - 1);
+      this.wakeDrive();
+      return true;
+    }
     this.stats.errors++;
     if (code === "insufficient_credits") return this.onInsufficientCredits(err);
-    if (code === "empty_buffer" || code === "audio_input_transcript_unavailable") return true; // benign (§5.1, §7)
+    if (BENIGN_ERROR_CODES.has(code)) return true;
     if (code === "buffer_full") {
       this.sendJson({ type: "input_audio_buffer.commit" });
       return true;
@@ -744,21 +995,36 @@ export class Session {
     return false;
   }
 
-  /** A response is still running server-side (typically ours, racing its
-   * own cancellation). Do NOT retry immediately: a response.create storm
-   * into a cancelling lane keeps it wedged. Back off, let the in-flight
-   * response end (done/cancelled), then the run loop re-opens. */
+  /** The server refused a question revision: it keeps the previous one, so
+   * the registry rolls back to it and the revision's latches reject. */
+  private onQuestionsRefused(rev: number, ev: Record<string, unknown>): void {
+    this.stats.errors++;
+    const message = typeof ev.error === "string" ? ev.error : `question revision ${rev} refused`;
+    const kept = this.qrev.refuse(rev, new ProtocolError("question_invalid", message));
+    if (kept) this.registry = kept.slice();
+    console.error(`[sense] question revision ${rev} refused: ${message}`);
+    this.emit({ type: "error", code: "question_invalid", message, raw: ev });
+  }
+
+  /** The server refused a `response.create`: a response is still running
+   * (ours racing its cancel, or one whose terminal is lost). Never storm the
+   * lane: hold the reopen until a terminal arrives or `CANCEL_SETTLE_MS`
+   * passes, then try once more. Each refusal counts toward the wedge redial. */
   private onResponseInProgress(): boolean {
-    this.reopenNotBefore = Date.now() + 2_000;
+    this.awaitingTerminal = true;
+    this.settleDeadline = Date.now() + CANCEL_SETTLE_MS;
     this.turnOpen = false;
     // A live cadence turn the server never settles bricks the lane: the
     // cancelled response never resolves (no done/cancelled event), every
     // reopened turn is refused with response_in_progress, and commits bind
     // nothing (empty_buffer). Prod evidence 2026-11-15: any barge-in
     // (question or state edits) left the session spinning on this pair
-    // forever. Three refusals in a row with no wave in between (~6 s of
-    // 2 s backoff) is the stuck signature, not the cancel race — drop the
-    // wire and let the §7 reconnect dial a FRESH server session.
+    // forever. Three refusals in a row with no wave in between is the stuck
+    // signature, not the cancel race — drop the wire and let the §7
+    // reconnect dial a FRESH server session. The same holds with no cancel
+    // pending: a terminal that never comes (or one that a cancel_not_active
+    // or a stale terminal already accounted for) must not close the turn
+    // forever.
     if (++this.wedgeRefusals >= 3) {
       this.wedgeRefusals = 0;
       console.error("[sense] response_in_progress refused 3x with no waves — redialing fresh");
@@ -826,44 +1092,66 @@ export class Session {
   }
 
   /** §6.3 client-side wave assembly: one decision line per question per wave;
-   * a repeat qid closes the previous wave. */
+   * a repeat qid closes the previous wave. Visual (`wave: "visual"`, §6.5) and
+   * point (`wave: "point"`, §6.6) waves assemble apart. */
   private onDecisionLine(line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{") || !trimmed.includes('"sense.decision"')) return;
-    let ev: Record<string, unknown>;
-    try {
-      ev = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
+    const parsed = decisionEvent(line);
+    if (!parsed) return;
+    const { ev, rev } = parsed;
+    const kind: WaveKind = ev.wave === "visual" || ev.wave === "point" ? ev.wave : "audio";
+    if (ev.event === "sense.wave") {
+      this.flushAccumulator(rev, kind);
+      return;
+    }
+    if (ev.event === "sense.questions") {
+      this.onQuestionsRefused(rev ?? this.qrev.rev, ev);
       return;
     }
     const qid = String(ev.id ?? ev.question ?? "");
-    if (!qid) return;
-    if (this.accumulator.has(qid)) this.flushAccumulator();
-    this.accumulator.set(qid, ev);
-    // The wave's tMs is the decision's MEDIA timestamp (protocol §6).
-    // audio_t_ms IS that position on every seat since 2026-11-05; older
-    // seats stamped per-wave COMPUTE time in t_ms — prefer the position.
-    if (typeof ev.audio_t_ms === "number") this.accTMs = ev.audio_t_ms;
-    else if (typeof ev.t_ms === "number") this.accTMs = ev.t_ms;
-    this.stats.decisions++;
+    if (qid) this.assemble(qid, ev, rev, kind);
   }
 
-  private flushAccumulator(): void {
-    if (this.accumulator.size === 0) return;
+  /** Adds one decision line to its wave. A repeated question, or another revision's line, starts the next wave. */
+  private assemble(qid: string, ev: Record<string, unknown>, rev: number | undefined, kind: WaveKind): void {
+    const a = this.assembly[kind];
+    if (a.answers.has(qid) || a.rev !== rev) this.flushAccumulator(undefined, kind);
+    a.answers.set(qid, ev);
+    a.rev = rev;
+    a.tMs = mediaTime(ev) ?? a.tMs;
+    this.stats.decisions++;
+    this.flushComplete(kind);
+  }
+
+  /** Deliver a wave the moment it answers its whole set. An untagged audio wave ends only at the
+   * next one's first line: a server that sends no `rev` may answer the video questions on it too. */
+  private flushComplete(kind: WaveKind): void {
+    const { answers, rev } = this.assembly[kind];
+    const sent = this.qrev.sent(rev) ?? (kind === "audio" ? undefined : this.qrev.current);
+    if (sent === undefined) return;
+    const due = waveSets(sent, kind).at(-1)!;
+    if (due.length === answers.size && due.every((q) => answers.has(q.name))) this.flushAccumulator(undefined, kind);
+  }
+
+  /** Decode and deliver the accumulated wave; `boundaryRev` is the revision its `sense.wave` boundary carried. */
+  private flushAccumulator(boundaryRev?: number, kind: WaveKind = "audio"): void {
+    const a = this.assembly[kind];
+    if (a.answers.size === 0) return;
     const payload = {
       wave_id: this.waveSeq,
-      t_ms: this.accTMs,
-      results: Object.fromEntries(this.accumulator) as Record<string, unknown>,
+      t_ms: a.tMs,
+      results: Object.fromEntries(a.answers) as Record<string, unknown>,
     };
-    this.accumulator.clear();
+    a.answers.clear();
+    const tag = a.rev ?? boundaryRev;
+    a.rev = undefined;
     try {
-      const wave = Wave.decode(this.registry, payload);
+      const wave = this.qrev.decode(payload, tag, Date.now(), kind);
       this.waveSeq++;
       this.stats.waves++;
       this.deliver(wave);
     } catch (err) {
       if (err instanceof ProtocolError) {
-        // A wave that does not answer every registered question is a
+        // A wave that does not answer every question of its set is a
         // protocol error: log it, count it, and drop the partial group.
         // Never treat it as false/hold or let one partial wave kill the session.
         this.stats.protocolErrors++;
@@ -920,6 +1208,11 @@ export class Session {
 
   // ---- public streaming surface -------------------------------------------
 
+  /** The reopen holds while a cancel or a refusal waits on its terminal, for at most `CANCEL_SETTLE_MS`. */
+  private holdingForTerminal(): boolean {
+    return (this.cancelsPending > 0 || this.awaitingTerminal) && Date.now() < this.settleDeadline;
+  }
+
   /** The run loop's turn-open gate (§4: first input opens; backoff holds). */
   private shouldOpenTurn(): boolean {
     // No wire (e.g. a session_gone redial in flight): opening now would drop
@@ -929,7 +1222,7 @@ export class Session {
       !this.turnOpen &&
       !this.isClosed &&
       this.inputSinceTurn > 0 &&
-      Date.now() >= this.reopenNotBefore
+      !this.holdingForTerminal()
     );
   }
 
@@ -1035,6 +1328,8 @@ export class Session {
 
   async close(): Promise<void> {
     this.isClosed = true;
+    clearTimeout(this.removeTimer ?? undefined);
+    this.qrev.close(new ProtocolError("protocol", "session closed"));
     this.dialAbort.abort(new ProtocolError("protocol", "session closed while connecting"));
     this.stopPresence();
     this.wakeDrive(); // the drive loop must not park through a close
@@ -1083,7 +1378,10 @@ function pumpSource(
   const push = (chunk: unknown): void => {
     if (kind === "audio") session.emitAudio(toB64(chunk as Uint8Array | ArrayBuffer));
     else if (kind === "video") session.emitVideo(chunk as Uint8Array | ArrayBuffer);
-    else session.emitText(String(chunk), "append");
+    else {
+      const text = String(chunk);
+      if (!session.appendText(text)) session.emitText(text, "append");
+    }
   };
   if (typeof src === "function") {
     const done = (async () => {

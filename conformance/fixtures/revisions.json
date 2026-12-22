@@ -1,0 +1,67 @@
+{
+  "about": "Question-set revisions (protocol §2.1, §6.3). Revision 0 is `initial`; each `commit` sends the next revision. A `wave` answers the listed noul questions (all true), optionally tagged with the server's `rev`; it decodes to `answered` (the question names of the revision it answered) or fails with the protocol error `error`. `refuse` is a question_invalid for that revision; `current` is the set kept.",
+  "cases": [
+    {
+      "name": "a wave of the old set after an add is delivered; once the new set answered, the old one is a protocol error",
+      "initial": ["a"],
+      "steps": [
+        { "commit": ["a", "b"] },
+        { "wave": ["a"], "answered": ["a"] },
+        { "wave": ["a", "b"], "answered": ["a", "b"] },
+        { "wave": ["a"], "error": "missing_answer" }
+      ]
+    },
+    {
+      "name": "a tagged wave decodes against the revision it names",
+      "initial": ["a", "b"],
+      "steps": [
+        { "commit": ["b", "c"] },
+        { "wave": ["a", "b"], "rev": 0, "answered": ["a", "b"] },
+        { "wave": ["b", "c"], "rev": 1, "answered": ["b", "c"] }
+      ]
+    },
+    {
+      "name": "a tag that names no pending revision falls back to the answer ids",
+      "initial": ["a"],
+      "steps": [{ "wave": ["a"], "rev": 7, "answered": ["a"] }]
+    },
+    {
+      "name": "a tagged wave missing an answer of its revision is a protocol error",
+      "initial": ["a"],
+      "steps": [
+        { "commit": ["a", "b"] },
+        { "wave": ["a"], "rev": 1, "error": "missing_answer" }
+      ]
+    },
+    {
+      "name": "a wave that answers no pending revision completely is a protocol error",
+      "initial": ["a", "b"],
+      "steps": [
+        { "commit": ["a", "b", "c"] },
+        { "wave": ["a"], "error": "missing_answer" }
+      ]
+    },
+    {
+      "name": "a refused revision is dropped: the previous one stays current",
+      "initial": ["a"],
+      "steps": [
+        { "commit": ["a", "b"] },
+        { "refuse": 1, "current": ["a"] },
+        { "wave": ["a", "b"], "error": "unknown_question" },
+        { "wave": ["a"], "answered": ["a"] }
+      ]
+    },
+    {
+      "name": "revisions in flight: each wave decodes against the one it answers",
+      "initial": ["a"],
+      "steps": [
+        { "commit": ["a", "b"] },
+        { "commit": ["b"] },
+        { "wave": ["a"], "answered": ["a"] },
+        { "wave": ["a", "b"], "answered": ["a", "b"] },
+        { "wave": ["b"], "answered": ["b"] },
+        { "wave": ["a", "b"], "error": "unknown_question" }
+      ]
+    }
+  ]
+}

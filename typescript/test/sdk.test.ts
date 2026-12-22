@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import {
   Context,
   OutOfCreditsError,
@@ -594,6 +594,7 @@ describe("wedge self-heal", () => {
     });
     await s.connect();
     s.emitText("the pushed state", "replace");
+    s.bargeIn(); // the wedge is a cancel the server never settles
     const refuse = { type: "error", error: { code: "response_in_progress" } };
     wires[0]!.emit(refuse);
     wires[0]!.emit(refuse);
@@ -808,7 +809,7 @@ describe("turn boundary on cancel", () => {
     await s.close();
   });
 
-  test("a response_in_progress refusal backs off instead of hammering the lane", async () => {
+  test("a response_in_progress refusal holds the reopen until the response ends instead of hammering the lane", async () => {
     const w = new FakeWire();
     const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
     await s.connect();
@@ -824,14 +825,202 @@ describe("turn boundary on cancel", () => {
     w.sent.length = 0;
     s.emitAudio(toB64(new Uint8Array(960)));
     await waitFor(() => sentHas(w, "response.create"), 2_000);
-    // The server refuses the reopen: the client must go quiet, not retry at
-    // wake cadence, until the backoff elapses.
+    // The server refuses the reopen: a response is still in flight. The
+    // client must go quiet — no retry at wake cadence — until that response
+    // ends (or the 1 s bound passes; the waits here stay inside it).
     w.sent.length = 0;
     w.messageCb?.(JSON.stringify({ type: "error", error: { code: "response_in_progress" } }));
-    await new Promise((r) => setTimeout(r, 1_000));
+    await new Promise((r) => setTimeout(r, 400));
     expect(sentHas(w, "response.create")).toBe(false);
     s.emitAudio(toB64(new Uint8Array(960)));
-    await waitFor(() => sentHas(w, "response.create"), 4_000);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(sentHas(w, "response.create")).toBe(false);
+    w.messageCb?.(JSON.stringify({ type: "response.done", response: { status: "completed" } }));
+    await waitFor(() => sentHas(w, "response.create"), 2_000);
+    await s.close();
+  });
+});
+
+/** A wire that behaves like the realtime proxy's response lifecycle: one
+ * response in flight per connection, a second `response.create` is refused
+ * with `response_in_progress`, and a `response.cancel` settles
+ * (`response.cancelled`) only after the in-flight turn unwinds, `settleMs`
+ * later. A cancel with nothing to cancel, or one already pending, is refused
+ * with `response_cancel_not_active`. */
+class ProxyWire {
+  sent: unknown[] = [];
+  inFlight = false;
+  cancelling = false;
+  settleMs = 350;
+  readonly createdAt: number[] = [];
+  readonly settledAt: number[] = [];
+  refusals = 0;
+  private messageCb: ((raw: string) => void) | null = null;
+  readonly kind = "ws" as const;
+  onMessage(cb: (raw: string) => void): void {
+    this.messageCb = cb;
+  }
+  closed = false;
+  private closeCbs: ((code?: number) => void)[] = [];
+  onClose(cb: (code?: number) => void): void {
+    this.closeCbs.push(cb);
+  }
+  /** A real wire reports its own close() through onClose. */
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const cb of this.closeCbs) cb(0);
+  }
+  emit(event: unknown): void {
+    this.messageCb?.(JSON.stringify(event));
+  }
+  private reply(event: unknown): void {
+    setTimeout(() => this.emit(event), 0);
+  }
+  sendJson(obj: unknown): void {
+    this.sent.push(obj);
+    if (!hasType(obj)) return;
+    if (obj.type === "response.create") {
+      if (this.inFlight) {
+        this.refusals++;
+        this.reply({ type: "error", error: { code: "response_in_progress" } });
+        return;
+      }
+      this.inFlight = true;
+      this.createdAt.push(performance.now());
+    } else if (obj.type === "response.cancel") {
+      if (!this.inFlight || this.cancelling) {
+        this.reply({ type: "error", error: { code: "response_cancel_not_active" } });
+        return;
+      }
+      this.cancelling = true;
+      setTimeout(() => {
+        this.inFlight = false;
+        this.cancelling = false;
+        this.settledAt.push(performance.now());
+        this.emit({ type: "response.cancelled", response: { status: "cancelled" } });
+      }, this.settleMs);
+    }
+  }
+}
+
+const waitFor = async (check: () => boolean, ms = 6_000): Promise<void> => {
+  for (let i = 0; i < ms / 10 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+  if (!check()) throw new Error("condition not met in time");
+};
+const chunk = () => toB64(new Uint8Array(960));
+// The SDK's own latency budget on top of what the proxy needs to settle.
+const GAP_BUDGET_MS = 300;
+const pumps: ReturnType<typeof setInterval>[] = [];
+afterEach(() => {
+  for (const p of pumps.splice(0)) clearInterval(p);
+});
+
+describe("reopening after a barge-in", () => {
+  const question = (name: string) => new Question({ name, kind: "noul", instructions: `${name}?` });
+
+  async function liveSession(w: ProxyWire): Promise<Session> {
+    const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
+    await s.connect();
+    void (async () => {
+      for await (const _ of s.run()) {
+        // discard; the drive must keep turning
+      }
+    })();
+    // Live input keeps flowing, as a mic does; the reopen needs some.
+    pumps.push(setInterval(() => s.emitAudio(chunk()), 40));
+    await waitFor(() => w.createdAt.length === 1);
+    return s;
+  }
+
+  test("setQuestions reopens within the budget once the cancel settles, with no refusal and no backoff", async () => {
+    const w = new ProxyWire();
+    const s = await liveSession(w);
+    s.setQuestions([question("holding")]);
+    await waitFor(() => w.createdAt.length === 2);
+    expect(w.refusals).toBe(0);
+    expect(w.createdAt[1]! - w.settledAt[0]!).toBeLessThan(GAP_BUDGET_MS);
+    await s.close();
+  });
+
+  test("two setQuestions in a row: the second cancel is not_active, still one reopen after the settle", async () => {
+    const w = new ProxyWire();
+    const s = await liveSession(w);
+    s.setQuestions([question("first")]);
+    await new Promise((r) => setTimeout(r, 100));
+    s.setQuestions([question("second")]);
+    await waitFor(() => w.createdAt.length === 2);
+    expect(w.refusals).toBe(0);
+    expect(w.createdAt[1]! - w.settledAt[0]!).toBeLessThan(GAP_BUDGET_MS);
+    expect(s.stats.errors).toBe(0); // response_cancel_not_active is a settled cancel, not an error
+    await s.close();
+  });
+
+  test("a bounded wait: a cancel the server never settles reopens after 1 s", async () => {
+    const w = new ProxyWire();
+    const s = await liveSession(w);
+    w.settleMs = 60_000; // the cancel never settles in this test's lifetime
+    const t0 = performance.now();
+    s.setQuestions([question("holding")]);
+    await waitFor(() => w.refusals === 1);
+    const waited = performance.now() - t0;
+    expect(waited).toBeGreaterThanOrEqual(1_000);
+    expect(waited).toBeLessThan(1_500);
+    await s.close();
+  });
+});
+
+describe("a response in flight that the SDK did not cancel", () => {
+  test("a response_in_progress refusal with no cancel pending holds the reopen and retries on the next response.done", async () => {
+    const w = new ProxyWire();
+    w.inFlight = true; // a response the SDK did not cancel is still running
+    const s = new Session({ apiKey: "k", questions: QUESTIONS, wireFactory: () => Promise.resolve(w as never) });
+    await s.connect();
+    void (async () => {
+      for await (const _ of s.run()) {
+        // discard
+      }
+    })();
+    s.emitAudio(chunk());
+    await waitFor(() => w.refusals === 1);
+    // A response the SDK did not cancel is in flight: no retry storm while it runs.
+    await new Promise((r) => setTimeout(r, 400));
+    s.emitAudio(chunk());
+    await new Promise((r) => setTimeout(r, 200));
+    expect(w.refusals).toBe(1);
+    w.inFlight = false;
+    const t0 = performance.now();
+    w.emit({ type: "response.done", response: { status: "completed" } });
+    await waitFor(() => w.createdAt.length === 1);
+    expect(w.createdAt[0]! - t0).toBeLessThan(GAP_BUDGET_MS);
+    await s.close();
+  });
+
+  test("a response in flight that never ends, with no cancel pending, is retried and then redialed within the bound", async () => {
+    const wires: ProxyWire[] = [];
+    const s = new Session({
+      apiKey: "k",
+      questions: QUESTIONS,
+      wireFactory: () => {
+        const w = new ProxyWire();
+        w.inFlight = wires.length === 0; // a response nobody will ever terminate
+        wires.push(w);
+        return Promise.resolve(w as never);
+      },
+    });
+    await s.connect();
+    void (async () => {
+      for await (const _ of s.run()) {
+        // discard
+      }
+    })();
+    pumps.push(setInterval(() => s.emitAudio(chunk()), 40));
+    const t0 = performance.now();
+    await waitFor(() => wires.length === 2);
+    // Three refusals, one bounded wait each: ~3 s, not "never".
+    expect(performance.now() - t0).toBeLessThan(4_000);
+    expect(wires[0]!.refusals).toBe(3);
+    expect(wires[0]!.closed).toBe(true);
+    await waitFor(() => wires[1]!.createdAt.length === 1);
     await s.close();
   });
 });

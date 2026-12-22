@@ -7,7 +7,7 @@
 import { opsFor } from "./predicate.ts";
 import type { Predicate } from "./predicate.ts";
 
-export type QuestionKind = "noul" | "choice" | "score";
+export type QuestionKind = "noul" | "choice" | "score" | "text" | "point";
 
 /** noul criteria: an optional {true, false} description pair. */
 export interface NoulCriteria {
@@ -32,6 +32,10 @@ export interface QuestionInit {
   /** noul: optional {true,false} map; choice: name -> description map;
    * score: ordered array of level descriptions (low end first). */
   criteria?: NoulCriteria | ChoiceCriteria | ScoreCriteria;
+  /** `"video"`: answer this question from the video stream alone, on a wave
+   * the server runs for each new frame (protocol §6.5). Without it the
+   * question rides the audio-cadence waves. */
+  modality?: "video";
 }
 
 /** Validated criteria for one kind: option/level names for decode-time
@@ -41,6 +45,7 @@ function parseCriteria(
   name: string,
   criteria: QuestionInit["criteria"],
 ): { options?: string[]; levels?: string[]; descriptions?: Record<string, string> } {
+  if (kind === "text" || kind === "point") return {};
   if (kind === "score") return scoreCriteria(name, criteria);
   if (kind === "noul") return noulCriteria(name, criteria);
   return choiceCriteria(name, criteria);
@@ -91,6 +96,8 @@ export class Question {
   readonly levels?: string[];
   /** choice/noul criteria: name -> description. */
   readonly descriptions?: Record<string, string>;
+  /** `"video"` for a question answered on the per-frame visual waves. */
+  readonly modality?: "video";
 
   constructor(init: QuestionInit) {
     if (typeof init.name !== "string" || init.name.trim() === "") {
@@ -108,6 +115,12 @@ export class Question {
     this.options = parsed.options;
     this.levels = parsed.levels;
     this.descriptions = parsed.descriptions;
+    if (init.modality !== undefined) {
+      if (init.modality !== "video") {
+        throw new Error(`question "${init.name}" modality must be "video" when given`);
+      }
+      this.modality = init.modality;
+    }
   }
 
   /** argmax accessor: `actions.top.eq("respond")`. */
@@ -149,9 +162,9 @@ export class Question {
 }
 
 /** The §2 instructions envelope body (values, not the JSON string). Only
- * Jev's keys go on the wire: `type`, `instructions`, `criteria` — noul omits
- * `criteria` when not given, choice sends the name -> description map, score
- * sends the ordered description array. */
+ * Jev's keys go on the wire: `type`, `instructions`, `criteria`, `modality` —
+ * noul omits `criteria` when not given, choice sends the name -> description
+ * map, score sends the ordered description array, and text sends no criteria. */
 export function instructionsEnvelope(
   questions: readonly Question[],
   hz: number,
@@ -161,6 +174,7 @@ export function instructionsEnvelope(
     const entry: Record<string, unknown> = { type: q.kind, instructions: q.instructions ?? "" };
     if (q.kind === "score") entry.criteria = q.levels;
     else if (q.descriptions) entry.criteria = q.descriptions;
+    if (q.modality) entry.modality = q.modality;
     out[q.name] = entry;
   }
   return { questions: out, hz };

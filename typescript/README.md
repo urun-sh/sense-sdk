@@ -116,7 +116,9 @@ const attached = await session.attach({ stream }); // resamples + pushes continu
 
 ```ts
 // server: POST https://inference.urun.sh/v1/realtime/client_secrets with
-// `Authorization: Bearer $URUN_API_KEY` → { value: "ek_…", expires_at }
+// `Authorization: Bearer $URUN_API_KEY` and a body naming the model,
+// {"session":{"type":"realtime","model":"sense-latest"}} (no model is 400)
+// → { value: "<JWT>", expires_at }: a signed JWT, not an `ek_…` key; treat it as opaque
 
 // browser: the SDK re-resolves a fresh secret per dial/redial
 const app = new Sense({
@@ -186,6 +188,29 @@ session.onEvent((ev) => {
 });
 session.state; // "connecting" | "live" | "reconnecting" | "closed" | "failed"
 ```
+
+## State machines and plans
+A `Machine` moves an app between named states when a guard holds: a Sense question about the screen (`seen`), something the caller said (`heard`), an app check such as a DOM read (`check`), or a timeout (`after`). Transitions can run an action, `any` transitions apply in every state, and `any!` transitions cancel the running action. The machine adds the questions its guards need to the session and removes them when no transition uses them; a server that supports question deltas applies them without restarting the answer stream (see [the protocol](https://github.com/urun-sh/sense-sdk/blob/main/docs/protocol.md) §2.1).
+
+```ts
+import { Machine, check } from "@urun-sh/sense";
+
+const m = new Machine(session, { initial: "inbox" });
+const draftOpen = m.noul("draft_open", { instructions: "Is an email draft open on screen?" });
+m.in("inbox").when(draftOpen.eq(true)).to("composing");
+m.in("composing").when(check(() => pageSaysSent()), notifySent).to("done");
+const outcome = await m.settled(); // outcome.end: done, stopped, missed, failed or escalated
+```
+
+The package also installs a `sense` command that runs a plan written as lines, one action or transition per line ([example](https://github.com/urun-sh/sense-sdk/blob/main/examples/plans/hn.txt)):
+
+```bash
+npx sense check plan.txt                     # parse, print each line in its canonical form
+npx sense run plan.txt --executor stdout     # dry run: walk the plan, act on nothing
+npx sense run plan.txt --url https://news.ycombinator.com/   # act in Chromium through Playwright
+```
+
+`sense run` reads stdin when no file is given, so a planner can stream lines into a running plan. Sense guards in plans (`"Is a draft open?"`) need `--sense` and `URUN_API_KEY`. Its events go to stdout as JSON lines; the exit code says how the run ended (0 done, 1 failed, 3 escalated, 4 missed, 5 stopped). The Playwright executor needs Playwright: `npm i playwright`, then `npx playwright install chromium`.
 
 ## Next steps
 Beyond this example, the SDK also has predicates + `app.when(pred, handler)` for edge-triggered handlers, and `app.onWave(handler)` to observe every completed wave. Refer to the [Sense reference](https://docs.urun.sh/docs/sense/reference?facet=session) for details.
