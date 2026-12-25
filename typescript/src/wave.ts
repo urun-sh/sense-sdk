@@ -36,6 +36,8 @@ export class Result {
   readonly top: string;
   /** Where a point question points, when this is a point result. */
   readonly point?: PointAnswer;
+  /** The newest video frame this answer decided on: the sha1 (hex) of its JPEG bytes as sent; undefined when the server names none. */
+  readonly frame?: string;
 
   constructor(init: {
     id: string;
@@ -49,6 +51,7 @@ export class Result {
     text?: string;
     textRev?: number;
     point?: PointAnswer;
+    frame?: string;
   }) {
     this.id = init.id;
     this.kind = init.kind;
@@ -61,6 +64,7 @@ export class Result {
     this.text = init.text;
     this.textRev = init.textRev;
     this.point = init.point;
+    this.frame = init.frame;
   }
 
   pOption(name: string): number {
@@ -93,6 +97,7 @@ export class Score extends Result {
     confidence: number;
     /** The level description the server echoed back as the choice, when given. */
     echo?: string;
+    frame?: string;
   }) {
     const byName: Record<string, number> = {};
     let expected = 0;
@@ -115,6 +120,7 @@ export class Score extends Result {
       confidence: init.confidence,
       distribution: byName,
       top: level,
+      frame: init.frame,
     });
     this.levels = init.levels;
     this.level = level;
@@ -245,9 +251,14 @@ function decodeAnswerEnvelope(q: Question, ans: unknown): {
   return { a, probs, confidence };
 }
 
+/** The frame an answer names (protocol §6.5, §6.6), if any. */
+function frameOf(a: WireAnswer): string | undefined {
+  return typeof a.media_ref === "string" ? a.media_ref : undefined;
+}
+
 function decodeNoulResult(
   q: Question,
-  a: { choice?: unknown; noul?: unknown },
+  a: WireAnswer,
   probs: Record<string, number>,
   confidence: number,
   waveId: number,
@@ -274,12 +285,13 @@ function decodeNoulResult(
     confidence,
     distribution: probs,
     top: noulTop(choice),
+    frame: frameOf(a),
   });
 }
 
 function decodeChoiceResult(
   q: Question,
-  a: { choice?: unknown },
+  a: WireAnswer,
   probs: Record<string, number>,
   confidence: number,
   waveId: number,
@@ -302,12 +314,13 @@ function decodeChoiceResult(
     confidence,
     distribution: probs,
     top,
+    frame: frameOf(a),
   });
 }
 
 function decodeTextResult(
   q: Question,
-  a: { text?: unknown; text_rev?: unknown },
+  a: WireAnswer,
   confidence: number,
   waveId: number,
 ): Result {
@@ -329,6 +342,7 @@ function decodeTextResult(
     top: a.text,
     text: a.text,
     textRev,
+    frame: frameOf(a),
   });
 }
 
@@ -360,6 +374,7 @@ function decodePointResult(q: Question, a: WireAnswer, confidence: number, waveI
       target: a.instructions,
       frame: a.media_ref,
     },
+    frame: a.media_ref,
   });
 }
 
@@ -378,7 +393,7 @@ function decodeResult(q: Question, ans: unknown, waveId: number): Result {
 
 function decodeScoreResult(
   q: Question,
-  a: { choice?: unknown },
+  a: WireAnswer,
   probs: Record<string, number>,
   confidence: number,
   waveId: number,
@@ -407,6 +422,7 @@ function decodeScoreResult(
   }
   return new Score({
     id: q.name,
+    frame: frameOf(a),
     waveId,
     probs,
     levels: q.levels,
