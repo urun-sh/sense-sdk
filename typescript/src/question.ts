@@ -85,6 +85,14 @@ function choiceCriteria(name: string, criteria: QuestionInit["criteria"]): { opt
   return { descriptions: c, options: Object.keys(c) };
 }
 
+function answerLimit({ name, kind, maxTokens }: QuestionInit): number | undefined {
+  if (maxTokens === undefined) return undefined;
+  if (kind !== "text" || !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 48) {
+    throw new RangeError(`question "${name}" maxTokens must be an integer in 1..48, on a text question`);
+  }
+  return maxTokens;
+}
+
 /** One registered question. */
 export class Question {
   /** The answer key: `wave.result(name)`, `q.top.eq(...)`, predicates. */
@@ -126,12 +134,7 @@ export class Question {
       }
       this.modality = init.modality;
     }
-    if (init.maxTokens !== undefined) {
-      if (init.kind !== "text" || !Number.isInteger(init.maxTokens) || init.maxTokens < 1 || init.maxTokens > 48) {
-        throw new RangeError(`question "${init.name}" maxTokens must be an integer in 1..48, on a text question`);
-      }
-      this.maxTokens = init.maxTokens;
-    }
+    this.maxTokens = answerLimit(init);
   }
 
   /** argmax accessor: `actions.top.eq("respond")`. */
