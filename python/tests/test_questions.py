@@ -319,6 +319,17 @@ def test_a_server_that_does_not_split_answers_every_question_on_one_wave():
     assert wave is not None and sorted(wave.results) == ["said", "screen"]
 
 
+def test_a_realtime_text_answer_reaches_the_caller():
+    asm = WaveAssembler([noul("said"), Question("label", QuestionKind.TEXT, instructions="Label it.")])
+    assert asm.feed_line(decisions(["said"], 0.9, False)[0]) is None
+    line = {"event": "sense.decision", "id": "label", "t_ms": 0, "confidence": 0.8, "text": "a red mug", "text_rev": 3}
+    assert asm.feed_line(json.dumps(line)) is None
+    wave = asm.flush()
+    assert wave is not None
+    answer = wave.result("label")
+    assert (answer.value, answer.text, answer.text_rev) == ("a red mug", "a red mug", 3)
+
+
 # -- point questions: point waves (protocol §6.6) --------------------------------
 
 

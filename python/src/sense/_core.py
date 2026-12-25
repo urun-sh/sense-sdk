@@ -1194,21 +1194,9 @@ class WaveAssembler:
             t_ms = int(first.get("audio_t_ms") or first.get("t_ms") or 0)
         except (TypeError, ValueError, OverflowError):
             t_ms = 0
-        results = {}
-        for qid, ev in acc.items():
-            # Pass the raw values: from_wire maps absent/null probabilities to
-            # {} and rejects other non-objects ([] , "", 0), matching Wave.decode.
-            results[qid] = {
-                "choice": ev.get("choice"),
-                "probabilities": ev.get("probabilities"),
-                "confidence": ev.get("confidence"),
-                "media_ref": ev.get("media_ref"),
-            }
-            if ev.get("score") is not None:
-                results[qid]["score"] = ev["score"]
-            if kind == "point":
-                results[qid] |= {k: ev.get(k) for k in ("point", "bbox", "visible", "instructions")}
-        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag, kind=kind)
+        # Each answer is its decision line, as in the TypeScript SDK: from_wire
+        # reads the fields its kind needs, so a copied field list would drop some.
+        return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": acc}, tag, kind=kind)
 
 
 # ---------------------------------------------------------------------------
