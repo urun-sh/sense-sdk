@@ -169,6 +169,9 @@ class Question:
     #: ``"video"``: answered from the video stream alone, on a wave the server
     #: runs for each new frame (protocol §6.5); None rides the audio waves.
     modality: str | None = None
+    #: text only: the longest answer the server may write, 1..48 tokens (48
+    #: when None). A one-word answer comes much sooner with 1.
+    max_tokens: int | None = None
 
     def __post_init__(self) -> None:
         self.kind = QuestionKind(self.kind)
@@ -178,6 +181,12 @@ class Question:
             raise ValueError(f"question {self.name!r} needs non-empty instructions")
         if self.modality not in (None, "video"):
             raise ValueError(f"question {self.name!r} modality must be 'video' when given")
+        if self.max_tokens is not None and (
+            self.kind is not QuestionKind.TEXT
+            or type(self.max_tokens) is not int
+            or not 1 <= self.max_tokens <= 48
+        ):
+            raise ValueError(f"question {self.name!r} max_tokens must be an integer in 1..48, on a text question")
         self.criteria = self._validate_criteria()
 
     def _validate_criteria(self) -> Any:
@@ -296,13 +305,15 @@ class Question:
     # -- wire shape --------------------------------------------------------
     def to_envelope(self) -> dict[str, Any]:
         """The instructions-envelope entry for this question (protocol.md §2):
-        exactly Jev's keys — ``type``, ``instructions``, ``criteria``,
-        ``modality`` (only when set)."""
+        exactly the protocol's keys — ``type``, ``instructions``, ``criteria``,
+        ``modality`` and ``max_tokens`` (each only when set)."""
         entry: dict[str, Any] = {"type": self.kind.value, "instructions": self.instructions}
         if self.kind in (QuestionKind.CHOICE, QuestionKind.SCORE) or (self.kind is QuestionKind.NOUL and self.criteria is not None):
             entry["criteria"] = self.criteria
         if self.modality is not None:
             entry["modality"] = self.modality
+        if self.max_tokens is not None:
+            entry["max_tokens"] = self.max_tokens
 
         return entry
 

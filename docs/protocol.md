@@ -98,6 +98,8 @@ Questions are unconditional within a wave. The SDK envelope does not send `when`
 
 A question may add `"modality": "video"`: the server answers it from the video stream alone, on a wave it runs for each new frame, instead of on the audio-cadence waves (§6.5).
 
+A `text` question may add `"max_tokens"`, 1–48 (48 when not given): the longest answer the server may write. SDK option: `maxTokens` in TypeScript, `max_tokens` in Python.
+
 ### Session.update constraints
 
 The SDK sends `model`, `modalities`, and `instructions`, and `params` when the session was opened with them. Do not assume arbitrary OpenAI session fields or application metadata are forwarded to the model.

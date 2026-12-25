@@ -258,6 +258,14 @@ def test_envelope_marks_only_the_video_question():
         Question("x", QuestionKind.NOUL, instructions="x?", modality="audio")
 
 
+def test_only_a_text_question_limits_its_answer():
+    assert Question("t", QuestionKind.TEXT, instructions="Label it.", max_tokens=1).to_envelope()["max_tokens"] == 1
+    assert "max_tokens" not in Question("t", QuestionKind.TEXT, instructions="Label it.").to_envelope()
+    for kind, limit in [(QuestionKind.TEXT, 0), (QuestionKind.TEXT, 49), (QuestionKind.TEXT, True), (QuestionKind.NOUL, 1)]:
+        with pytest.raises(ValueError):
+            Question("t", kind, instructions="Label it.", max_tokens=limit)
+
+
 def test_a_visual_wave_is_delivered_on_its_own_line_and_audio_waves_answer_the_rest():
     asm = WaveAssembler([noul("said"), SCREEN])
     assert asm.feed_line(decisions(["said"], 0.1, False)[0]) is None
