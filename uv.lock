@@ -1894,7 +1894,7 @@ wheels = [
 
 [[package]]
 name = "urun-sense"
-version = "0.2.14"
+version = "0.2.15"
 source = { editable = "python" }
 dependencies = [
     { name = "aiohttp" },

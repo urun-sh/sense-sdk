@@ -262,6 +262,34 @@ describe("video questions (modality video, protocol §6.5)", () => {
     expect(s.stats.protocolErrors).toBe(0);
     await s.close();
   });
+
+  test("each visual answer names its frame, on one wave per server wave, delivered at its last line", async () => {
+    const { s, w } = await openSplit();
+    s.setQuestions([
+      noul("said"),
+      screen,
+      new Question({ name: "page", kind: "choice", instructions: "Which page?", criteria: { home: "The home page", cart: "The cart" }, modality: "video" }),
+      new Question({ name: "busy", kind: "score", instructions: "How busy?", criteria: ["calm", "full"], modality: "video" }),
+    ]);
+    const waves: Wave[] = [];
+    s.context.onWave((ctx) => waves.push(ctx.latest()!));
+    const answers = [
+      { id: "screen", choice: "true", probabilities: { true: 0.9, false: 0.1 } },
+      { id: "page", choice: "cart", probabilities: { home: 0.1, cart: 0.9 } },
+      { id: "busy", choice: "full", probabilities: { "0": 0.1, "1": 0.9 } },
+    ];
+    for (const [i, frame] of ["ab12", "cd34", undefined].entries()) {
+      for (const a of answers) {
+        expect(waves.length).toBe(i);
+        const line = { event: "sense.decision", wave: "visual", t_ms: 0, confidence: 0.9, ...a, media_ref: frame };
+        w.emit({ type: "response.output_text.delta", delta: `${JSON.stringify(line)}\n` });
+      }
+      expect(waves.length).toBe(i + 1);
+      expect(answers.map((a) => waves[i]!.result(a.id).frame)).toEqual([frame, frame, frame]);
+    }
+    expect(s.stats.protocolErrors).toBe(0);
+    await s.close();
+  });
 });
 
 describe("point questions (protocol §6.6)", () => {

@@ -291,6 +291,12 @@ Both SDKs bound what a remote endpoint can make them buffer:
 
 A server that splits by modality answers the questions registered with `"modality": "video"` on a **visual wave** for each new video frame (§5.2): a frame byte-identical to the previous one starts none. Its decision records carry `"wave": "visual"`. The other questions keep answering on the audio-cadence waves. Each wave then answers its own set: a visual wave every video question, an audio wave every other question; the completeness invariant (§6.2) holds per set.
 
+```json
+{"event":"sense.decision","id":"dialog","wave":"visual","t_ms":1200,"choice":"true","probabilities":{"true":0.82,"false":0.18},"confidence":0.82,"media_ref":"<sha1 of the frame>"}
+```
+
+`media_ref` is the newest frame the wave decided on: the SHA-1, in lowercase hex, of the JPEG bytes as sent. Both SDKs expose it as the result's `frame`, which is undefined (Python: `None`) when the server does not name one. Match it against the frames you sent to know which one an answer is about.
+
 With `session.params.visual_frames` = N (§2), the visual waves see only the last N *changed* frames, as stills, with no video history, and they run on every wave at the session's cadence, so video questions keep answering while the screen is still. Without it, a visual wave runs once per new frame, over the server's default video history.
 
 Both SDKs assemble visual records apart from audio records, and deliver a visual wave as soon as it answers every video question, since the next one may not come until the screen changes. A wave delivered this way carries only its own set: read a question only when the wave has it (`wave.has(...)` / `name in wave`). A `when` predicate that reads a question the wave lacks is not evaluated on that wave, so its edge state carries over to the next wave of the predicate's own set. A server that does not split answers every question, video ones included, on each audio-cadence wave; both SDKs decode those waves against the whole set.

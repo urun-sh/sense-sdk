@@ -267,6 +267,27 @@ def test_a_visual_wave_is_delivered_on_its_own_line_and_audio_waves_answer_the_r
     assert wave is not None and sorted(wave.results) == ["said"]
 
 
+def test_each_visual_answer_names_its_frame_on_one_wave_delivered_at_its_last_line():
+    video = [
+        SCREEN,
+        Question("page", QuestionKind.CHOICE, instructions="Which page?",
+                 criteria={"home": "The home page", "cart": "The cart"}, modality="video"),
+        Question("busy", QuestionKind.SCORE, instructions="How busy?", criteria=["calm", "full"], modality="video"),
+    ]
+    answers = [
+        {"id": "screen", "choice": "true", "probabilities": {"true": 0.9, "false": 0.1}},
+        {"id": "page", "choice": "cart", "probabilities": {"home": 0.1, "cart": 0.9}},
+        {"id": "busy", "choice": "full", "probabilities": {"0": 0.1, "1": 0.9}},
+    ]
+    asm = WaveAssembler([noul("said"), *video])
+    for ref in ({"media_ref": "ab12"}, {"media_ref": "cd34"}, {}):
+        lines = [{"event": "sense.decision", "wave": "visual", "t_ms": 0, "confidence": 0.9, **a, **ref} for a in answers]
+        assert [asm.feed_event(line) for line in lines[:-1]] == [None, None]
+        wave = asm.feed_event(lines[-1])
+        assert wave is not None
+        assert [wave.results[a["id"]].frame for a in answers] == [ref.get("media_ref")] * 3
+
+
 def test_a_when_on_a_video_question_fires_once_across_the_audio_waves_between_frames():
     from sense._core import Context
 

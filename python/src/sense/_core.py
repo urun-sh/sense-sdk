@@ -344,6 +344,7 @@ class Result:
         "text",
         "text_rev",
         "point",
+        "frame",
         "level",
         "_levels",
     )
@@ -361,6 +362,7 @@ class Result:
         text: str | None = None,
         text_rev: int | None = None,
         point: PointAnswer | None = None,
+        frame: str | None = None,
         level: str | None = None,
         levels: list[str] | None = None,
     ) -> None:
@@ -374,6 +376,9 @@ class Result:
         self.text = text
         self.text_rev = text_rev
         self.point = point
+        #: The newest video frame this answer decided on: the sha1 (hex) of its
+        #: JPEG bytes as sent; None when the server names none.
+        self.frame = frame
         self.level = level
         self._levels = levels
 
@@ -455,6 +460,7 @@ class _Answer:
     choice: Any
     text: Any
     text_rev: Any
+    frame: str | None
 
     @staticmethod
     def from_wire(ans: Mapping[str, Any], wave_id: int, qid: str) -> _Answer:
@@ -468,12 +474,14 @@ class _Answer:
             probs = {}
         if not isinstance(probs, Mapping):
             raise ProtocolError(f"wave {wave_id}: probabilities for {qid!r} is not an object")
+        frame = ans.get("media_ref")
         return _Answer(
             conf=_finite(conf, f"wave {wave_id}: confidence for {qid!r}"),
             probs=probs,
             choice=ans.get("choice"),
             text=ans.get("text"),
             text_rev=ans.get("text_rev"),
+            frame=frame if isinstance(frame, str) else None,
         )
 
 def _result_from(q: Question, ans: Mapping[str, Any], wave_id: int) -> Result:
@@ -493,6 +501,7 @@ def _result_from(q: Question, ans: Mapping[str, Any], wave_id: int) -> Result:
             top=a.text,
             text=a.text,
             text_rev=a.text_rev,
+            frame=a.frame,
         )
     if q.kind is QuestionKind.POINT:
         return _result_point(q, ans, wave_id, a)
@@ -510,8 +519,8 @@ def _numbers(v: Any, n: int, what: str) -> tuple[float, ...]:
 
 
 def _result_point(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer) -> Result:
-    target, frame, visible = ans.get("instructions"), ans.get("media_ref"), ans.get("visible")
-    if not isinstance(target, str) or not isinstance(frame, str):
+    target, visible = ans.get("instructions"), ans.get("visible")
+    if not isinstance(target, str) or a.frame is None:
         raise ProtocolError(f"wave {wave_id}: point answer for {q.name!r} does not name its target and frame")
     x, y = _numbers(ans.get("point"), 2, f"wave {wave_id}: point for {q.name!r}")
     left, top, right, bottom = _numbers(ans.get("bbox"), 4, f"wave {wave_id}: bbox for {q.name!r}")
@@ -529,8 +538,9 @@ def _result_point(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer)
             bbox=(left, top, right, bottom),
             visible=None if visible is None else _prob(visible, f"wave {wave_id}: visible for {q.name!r}"),
             target=target,
-            frame=frame,
+            frame=a.frame,
         ),
+        frame=a.frame,
     )
 
 
@@ -552,6 +562,7 @@ def _result_noul(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer) 
         p=p,
         distribution={"true": p, "false": 1.0 - p},
         top="true" if val else "false",
+        frame=a.frame,
     )
 
 
@@ -576,6 +587,7 @@ def _result_choice(q: Question, wave_id: int, a: _Answer) -> Result:
         p=dist.get(a.choice),
         distribution=dist,
         top=a.choice,
+        frame=a.frame,
     )
 
 
@@ -618,6 +630,7 @@ def _result_score(q: Question, ans: Mapping[str, Any], wave_id: int, a: _Answer)
         top=top,
         level=top,
         levels=levels,
+        frame=a.frame,
     )
 
 
@@ -1178,11 +1191,12 @@ class WaveAssembler:
                 "choice": ev.get("choice"),
                 "probabilities": ev.get("probabilities"),
                 "confidence": ev.get("confidence"),
+                "media_ref": ev.get("media_ref"),
             }
             if ev.get("score") is not None:
                 results[qid]["score"] = ev["score"]
             if kind == "point":
-                results[qid] |= {k: ev.get(k) for k in ("point", "bbox", "visible", "instructions", "media_ref")}
+                results[qid] |= {k: ev.get(k) for k in ("point", "bbox", "visible", "instructions")}
         return self.revisions.decode({"wave_id": wave_id, "t_ms": t_ms, "results": results}, tag, kind=kind)
 
 
