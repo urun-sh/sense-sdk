@@ -36,6 +36,9 @@ export interface QuestionInit {
    * the server runs for each new frame (protocol §6.5). Without it the
    * question rides the audio-cadence waves. */
   modality?: "video";
+  /** text only: the longest answer the server may write, 1..48 tokens
+   * (48 when not given). A one-word answer comes much sooner with 1. */
+  maxTokens?: number;
 }
 
 /** Validated criteria for one kind: option/level names for decode-time
@@ -98,6 +101,8 @@ export class Question {
   readonly descriptions?: Record<string, string>;
   /** `"video"` for a question answered on the per-frame visual waves. */
   readonly modality?: "video";
+  /** A text question's answer limit in tokens. */
+  readonly maxTokens?: number;
 
   constructor(init: QuestionInit) {
     if (typeof init.name !== "string" || init.name.trim() === "") {
@@ -120,6 +125,12 @@ export class Question {
         throw new Error(`question "${init.name}" modality must be "video" when given`);
       }
       this.modality = init.modality;
+    }
+    if (init.maxTokens !== undefined) {
+      if (init.kind !== "text" || !Number.isInteger(init.maxTokens) || init.maxTokens < 1 || init.maxTokens > 48) {
+        throw new RangeError(`question "${init.name}" maxTokens must be an integer in 1..48, on a text question`);
+      }
+      this.maxTokens = init.maxTokens;
     }
   }
 
@@ -162,9 +173,10 @@ export class Question {
 }
 
 /** The §2 instructions envelope body (values, not the JSON string). Only
- * Jev's keys go on the wire: `type`, `instructions`, `criteria`, `modality` —
- * noul omits `criteria` when not given, choice sends the name -> description
- * map, score sends the ordered description array, and text sends no criteria. */
+ * the protocol's keys go on the wire: `type`, `instructions`, `criteria`,
+ * `modality`, `max_tokens` — noul omits `criteria` when not given, choice
+ * sends the name -> description map, score sends the ordered description
+ * array, and text sends no criteria. */
 export function instructionsEnvelope(
   questions: readonly Question[],
   hz: number,
@@ -175,6 +187,7 @@ export function instructionsEnvelope(
     if (q.kind === "score") entry.criteria = q.levels;
     else if (q.descriptions) entry.criteria = q.descriptions;
     if (q.modality) entry.modality = q.modality;
+    if (q.maxTokens !== undefined) entry.max_tokens = q.maxTokens;
     out[q.name] = entry;
   }
   return { questions: out, hz };

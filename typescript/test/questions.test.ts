@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
-import { ProtocolError, Question, Sense, Session, Wave } from "../src/index.ts";
+import { ProtocolError, Question, Sense, Session, Wave, instructionsEnvelope } from "../src/index.ts";
 
 /** A wire that records what the session sends and lets the test play server events. */
 class FakeWire {
@@ -199,6 +199,14 @@ test("decodes a member text head and text revision", () => {
   });
   expect(w.result("text").text).toBe("hello");
   expect(w.result("text").textRev).toBe(3);
+});
+
+test("only a text question limits its answer", () => {
+  const text = (maxTokens?: number) => new Question({ name: "t", kind: "text", instructions: "Label it.", maxTokens });
+  expect(instructionsEnvelope([text(1)], 10).questions.t!.max_tokens).toBe(1);
+  expect("max_tokens" in instructionsEnvelope([text()], 10).questions.t!).toBe(false);
+  for (const limit of [0, 49, 1.5]) expect(() => text(limit)).toThrow(RangeError);
+  expect(() => new Question({ name: "n", kind: "noul", instructions: "Is it?", maxTokens: 1 })).toThrow(RangeError);
 });
 
 describe("video questions (modality video, protocol §6.5)", () => {
