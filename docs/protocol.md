@@ -180,6 +180,7 @@ Per-kind representations:
 - **Noul:** `choice` uses `"true"` or `"false"`, with corresponding probabilities. The SDK exposes a boolean `value` and `p = P(true)`, not confidence in whichever boolean was selected.
 - **Choice:** `choice` is an option name; the probability map is keyed by option name.
 - **Score:** the probability map uses string level indices such as `"0"`, `"1"`, and `"2"`. `score` can carry the expected ordinal. The SDK exposes the top level name, its probability, and the expected level index.
+- **Text:** the decision line carries the answer in `text`, a non-empty string, and `text_rev`, a non-negative integer. The SDK exposes `text` as the value, with `text_rev` in Python and `textRev` in TypeScript.
 
 The Python session buffers partial decision lines across text deltas. The current TypeScript session parses lines within each delta and requires each decision JSON record to be complete within that delta. Transport chunking of QUIC's outer JSON event stream is handled separately by both transports.
 

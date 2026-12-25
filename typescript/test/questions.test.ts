@@ -201,6 +201,19 @@ test("decodes a member text head and text revision", () => {
   expect(w.result("text").textRev).toBe(3);
 });
 
+test("a realtime text answer reaches the caller", async () => {
+  const w = new FakeWire();
+  const label = new Question({ name: "label", kind: "text", instructions: "Label it." });
+  const s = new Session({ apiKey: "k", questions: [label], wireFactory: () => Promise.resolve(w as never) });
+  await s.connect();
+  const waves: Wave[] = [];
+  s.context.onWave((ctx) => waves.push(ctx.latest()!));
+  const line = { event: "sense.decision", id: "label", t_ms: 0, confidence: 0.8, text: "a red mug", text_rev: 3 };
+  w.emit({ type: "response.output_text.delta", delta: `${JSON.stringify(line)}\n{"event":"sense.wave"}\n` });
+  expect(waves.map((x) => [x.result("label").value, x.result("label").text, x.result("label").textRev])).toEqual([["a red mug", "a red mug", 3]]);
+  await s.close();
+});
+
 test("only a text question limits its answer", () => {
   const text = (maxTokens?: number) => new Question({ name: "t", kind: "text", instructions: "Label it.", maxTokens });
   expect(instructionsEnvelope([text(1)], 10).questions.t!.max_tokens).toBe(1);
