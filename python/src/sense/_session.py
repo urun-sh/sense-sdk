@@ -83,6 +83,8 @@ MAX_FRAME_BYTES = 256_000
 RETRY_FLOOR_S = 5.0
 RETRY_CAP_S = 30.0
 RETRY_MAX_ATTEMPTS = 600
+#: How long an abandoned QUIC dial waits for its hangup before the next transport.
+HANGUP_TIMEOUT_S = 2.0
 
 #: Reconnect pacing for wires that die young (relay/GS churn): the same
 #: ladder the TS SDK runs. A wire that lived resets the ladder; a wire that
@@ -855,6 +857,7 @@ class Session:
         """POST the calls endpoint for a quic answer and connect the QuicWire."""
         http = _http_session()
         wire: QuicWire | None = None
+        call_id: object = None
         try:
             status, body = await post_call(
                 http,
@@ -873,6 +876,7 @@ class Session:
                 answer = json.loads(body)
             except ValueError as exc:
                 raise TransportFailed("calls answer is not JSON") from exc
+            call_id = answer.get("call_id") if isinstance(answer, dict) else None
             wire = QuicWire(answer, http)
             await wire.connect()
             return wire
@@ -880,14 +884,35 @@ class Session:
             # Covers CancelledError from the dial budget (asyncio.wait_for),
             # which is a BaseException — else the UDP-blocked path leaks the
             # session and QUIC connection on every auto reconnect.
-            if wire is not None:
-                await asyncio.shield(wire.close())  # closes http too
-            else:
-                try:
-                    await http.close()
-                except Exception:
-                    pass
+            try:
+                if isinstance(call_id, str) and call_id:
+                    # The hub holds a seat for an opened call until it is hung
+                    # up: before the next transport dials, or this client holds two.
+                    await asyncio.shield(self._hangup_call(http, call_id))
+            finally:
+                if wire is not None:
+                    await asyncio.shield(wire.close())  # closes http too
+                else:
+                    try:
+                        await http.close()
+                    except Exception:
+                        pass
             raise
+
+    async def _hangup_call(self, http: aiohttp.ClientSession, call_id: str) -> None:
+        """Hang up a call this client opened and gave up: the hub frees its seat
+        before it answers. Best effort: a call that is not hung up ends by
+        itself once its connect token expires."""
+        try:
+            res = await http.delete(
+                f"{self._calls_url()}/{urllib.parse.quote(call_id, safe='')}",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=aiohttp.ClientTimeout(total=HANGUP_TIMEOUT_S),
+            )
+            res.release()
+            log.debug("hangup of the abandoned call -> %s", res.status)
+        except Exception as exc:  # noqa: BLE001 - the next transport dials regardless
+            log.debug("hangup of the abandoned call failed: %s", exc)
 
     async def _dial_webrtc(self) -> RtcWire:
         """Create an RtcWire, run its connect, and clean up on failure."""

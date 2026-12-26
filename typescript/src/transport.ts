@@ -245,6 +245,9 @@ export interface WireOptions {
    * re-POSTs. An abandoned dial must leave the hub's queue, never be admitted
    * later for a client that is gone. */
   signal?: AbortSignal
+  /** The QUIC calls POST opened a call the hub can hang up (its `call_id`).
+   * {@link connectWire} hangs it up when it abandons the dial. */
+  onCall?: (callId: string) => void
 }
 
 export type WireDialer = (opts: WireOptions) => Promise<Wire>
@@ -607,6 +610,8 @@ interface CallsAnswer {
   url: string
   token: string
   certHashes: string[]
+  /** The hub's id for the call (`DELETE /v1/realtime/calls/<id>`); not every hub answers one. */
+  hangupId?: string
 }
 
 /** Validate the /calls answer. An empty certHashes list fails closed: the
@@ -621,7 +626,37 @@ export function parseCallsAnswer(raw: unknown): CallsAnswer {
   if (!Array.isArray(hashes) || hashes.length === 0 || !hashes.every((h) => typeof h === 'string')) {
     throw new TransportDialError('no certHashes served; refusing unauthenticated QUIC')
   }
-  return { callId: a.callId as string, url: a.url as string, token: a.token as string, certHashes: hashes as string[] }
+  const hangupId = typeof a.call_id === 'string' ? a.call_id : undefined
+  return { callId: a.callId as string, url: a.url as string, token: a.token as string, certHashes: hashes as string[], hangupId }
+}
+
+/** How long an abandoned dial waits for its hangup before the next transport. */
+const HANGUP_TIMEOUT_MS = 2_000
+
+/** Hang up a call this client opened and gave up: the hub frees its seat before
+ * it answers. Best effort: a call that is not hung up ends by itself once its
+ * connect token expires. */
+async function hangupCall(opts: WireOptions, callId: string): Promise<void> {
+  try {
+    const res = await fetch(`${opts.apiBaseUrl.replace(/\/+$/, '')}/v1/realtime/calls/${encodeURIComponent(callId)}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${opts.apiKey}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(HANGUP_TIMEOUT_MS),
+    })
+    wdbg(`hangup of the abandoned call -> ${res.status}`)
+  } catch (err) {
+    wdbg(`hangup of the abandoned call failed: ${errMessage(err)}`)
+  }
+}
+
+/** Give up a dial: abort its calls POST, close a wire that arrives late, and
+ * hang up the call it opened. The hub holds a seat for that call until then, so
+ * this finishes before the next transport dials: one client, one seat. */
+async function abandonDial(opts: WireOptions, abort: AbortController, reason: unknown, pending?: Promise<Wire>, callId?: string): Promise<void> {
+  abort.abort(reason)
+  void pending?.then((w) => w.close(), () => undefined)
+  if (callId !== undefined) await hangupCall(opts, callId)
 }
 
 export class QuicWire implements Wire {
@@ -652,6 +687,7 @@ export class QuicWire implements Wire {
       throw new TransportDialError(`POST /v1/realtime/calls?transport=quic -> ${res.status}: ${(await res.text()).slice(0, 200)}`)
     }
     const answer = parseCallsAnswer(await res.json())
+    if (answer.hangupId) this.opts.onCall?.(answer.hangupId)
     const t0 = Date.now()
     wdbg(`dial POST 201 callId=${answer.callId} url=${answer.url}`)
 
@@ -971,12 +1007,16 @@ export async function connectWire(
     const abort = new AbortController()
     const budget = dialBudget(TRANSPORT_DIAL_TIMEOUT_MS[name], `transport=${name} dial`)
     let pending: Promise<Wire> | undefined
+    let callId: string | undefined
     try {
       // Inside the try: a dialer that throws synchronously takes the same
       // fallback path as a rejected dial, and `finally` clears the budget.
       pending = dial(name, {
         ...opts,
         signal: opts.signal ? AbortSignal.any([opts.signal, abort.signal]) : abort.signal,
+        onCall: (id) => {
+          callId = id
+        },
         onQueued: (status) => {
           budget.restart(status.retry_after_ms ?? 0)
           opts.onQueued?.({ ...status, transport: name })
@@ -986,9 +1026,7 @@ export async function connectWire(
       console.info(`[sense] transport=${name} live`)
       return wire
     } catch (err) {
-      abort.abort(err)
-      // A late-resolving dial must not leak an orphaned live wire.
-      void pending?.then((w) => w.close(), () => undefined)
+      await abandonDial(opts, abort, err, pending, callId)
       if (opts.transport !== 'auto' || opts.signal?.aborted) throw err
       console.info(`[sense] transport=${name} failed (${errMessage(err)}) — falling back`)
     } finally {

@@ -589,3 +589,68 @@ describe("queued dial budget", () => {
     });
   });
 });
+
+describe("abandoned QUIC call", () => {
+  const answer = { callId: "c1", url: "https://edge.test/wt", token: "tok", certHashes: ["a".repeat(64)] };
+
+  /** Dial `auto` with a WebTransport that never gets through; report what left the client, in order. */
+  async function failedQuic(callsAnswer: object, FakeWT: () => object): Promise<{ sent: string[]; auth: string | null }> {
+    const sent: string[] = [];
+    let auth: string | null = null;
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      sent.push(`${init?.method} ${url.pathname}`);
+      if (init?.method !== "DELETE") return Response.json(callsAnswer, { status: 201 });
+      auth = new Headers(init.headers).get("authorization");
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+    try {
+      await withCtors({ WebTransport: FakeWT, RTCPeerConnection: FakeRtc }, () =>
+        connectWire({ ...baseOpts, transport: "auto" }, {
+          webrtc: async () => {
+            sent.push("webrtc dial");
+            return new FakeWire("webrtc");
+          },
+        }),
+      );
+    } finally {
+      globalThis.fetch = real;
+    }
+    return { sent, auth };
+  }
+
+  // `new`ed like the real WebTransport, so plain functions, not arrows.
+  function refused(): never {
+    throw new Error("handshake refused");
+  }
+
+  test("a failed handshake hangs the call up before webrtc dials", async () => {
+    const { sent, auth } = await failedQuic({ ...answer, call_id: "rtc_m1.abc" }, refused);
+    expect(sent).toEqual(["POST /v1/realtime/calls", "DELETE /v1/realtime/calls/rtc_m1.abc", "webrtc dial"]);
+    expect(auth).toBe(`Bearer ${baseOpts.apiKey}`);
+  });
+
+  test("a handshake that outlives the dial budget hangs the call up before webrtc dials", async () => {
+    const saved = TRANSPORT_DIAL_TIMEOUT_MS.quic;
+    TRANSPORT_DIAL_TIMEOUT_MS.quic = 40;
+    try {
+      const never = new Promise<never>(() => {});
+      let waiting = false;
+      function unanswered() {
+        waiting = true;
+        return { ready: never, closed: never, close() {} };
+      }
+      const { sent } = await failedQuic({ ...answer, call_id: "rtc_m1.abc" }, unanswered);
+      expect(waiting).toBe(true);
+      expect(sent).toEqual(["POST /v1/realtime/calls", "DELETE /v1/realtime/calls/rtc_m1.abc", "webrtc dial"]);
+    } finally {
+      TRANSPORT_DIAL_TIMEOUT_MS.quic = saved;
+    }
+  });
+
+  test("an answer with no call_id has nothing to hang up", async () => {
+    const { sent } = await failedQuic(answer, refused);
+    expect(sent).toEqual(["POST /v1/realtime/calls", "webrtc dial"]);
+  });
+});

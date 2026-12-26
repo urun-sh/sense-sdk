@@ -235,6 +235,9 @@ class _CallsRes:
         """The body text."""
         return self._body
 
+    def release(self) -> None:
+        """Nothing to release."""
+
 
 def _queued_202(ticket: str) -> _CallsRes:
     """The hub's queued answer; Retry-After 0 keeps the re-POST loop off the clock."""
@@ -249,6 +252,7 @@ class _CallsHttp:
         """Take the answers in order."""
         self.answers = list(answers)
         self.posts: list[dict] = []
+        self.sent: list[str] = []
 
     async def post(self, url, *, params=None, data=None, headers=None, allow_redirects=True):
         """Record the POST and answer the next scripted response."""
@@ -256,6 +260,11 @@ class _CallsHttp:
             {"params": dict(params or {}), "data": data, "headers": dict(headers or {}), "redirects": allow_redirects}
         )
         return self.answers.pop(0)
+
+    async def delete(self, url, *, headers=None, timeout=None):
+        """Record the hangup."""
+        self.sent.append(f"DELETE {url.partition('/v1/')[2]} {(headers or {}).get('Authorization', '')}")
+        return _CallsRes(200, "")
 
     async def close(self) -> None:
         """Nothing to release."""
@@ -295,6 +304,47 @@ def test_quic_dial_queued_reposts_with_ticket_and_reports_session_queued(monkeyp
         ("session.queued", "t1.1", "quic", 0),
         ("session.queued", "t1.1", "quic", 0),
     ]
+
+
+@pytest.mark.parametrize("handshake", ["refused", "outlives_budget"])
+@pytest.mark.parametrize("call_id", ["rtc_m1.abc", None])
+def test_abandoned_quic_call_is_hung_up_before_webrtc_dials(monkeypatch, handshake, call_id):
+    """The hub holds a seat per opened call: an abandoned QUIC call is hung up
+    before the next transport dials. An answer with no call_id has none to hang up."""
+    answer = {"callId": "c1", "url": "https://edge.test:4433/wt", "token": "tok", "certHashes": ["x"]}
+    if call_id:
+        answer["call_id"] = call_id
+    http = _CallsHttp([_CallsRes(201, json.dumps(answer))])
+    monkeypatch.setattr(sess_mod, "_http_session", lambda: http)
+
+    class _Quic:
+        """QuicWire fake whose handshake never gets through."""
+
+        def __init__(self, _answer, _http):
+            """Nothing to keep."""
+
+        async def connect(self):
+            """Fail at once, or hang past the dial budget."""
+            if handshake == "refused":
+                raise sess_mod.TransportFailed("handshake refused")
+            await asyncio.Event().wait()
+
+        async def close(self):
+            """Closed."""
+
+    monkeypatch.setattr(sess_mod, "QuicWire", _Quic)
+    monkeypatch.setitem(sess_mod.TRANSPORT_DIAL_TIMEOUTS_S, "quic", 0.05)
+    s = make_session(transport="auto")
+    s._transport_order = lambda: ["quic", "webrtc"]
+
+    async def webrtc():
+        http.sent.append("webrtc dial")
+        return object()
+
+    s._dial_webrtc = webrtc
+    asyncio.run(s._connect())
+    hangup = [f"DELETE realtime/calls/{call_id} Bearer {s.api_key}"] if call_id else []
+    assert http.sent == [*hangup, "webrtc dial"]
 
 
 def test_queued_dial_restarts_its_budget_and_an_expired_one_cancels_the_dial(monkeypatch):
