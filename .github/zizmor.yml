@@ -9,7 +9,11 @@ rules:
     ignore:
       - ci.yml:77
       - ci.yml:86
-      - release.yml:141
-      - release.yml:150
-      - release.yml:451
-      - release.yml:456
+      # Line-anchored: any edit above these lines shifts them (the 2026-11-29
+      # retention-days lines moved 141/150/451/456 by +2). Upgrade path that
+      # removes the anchors: install via `npm ci` against a committed
+      # conformance/package-lock.json (tracked: https://github.com/urun-sh/sense-sdk/issues/39).
+      - release.yml:143  # npm install the built tarball into the clean consumer
+      - release.yml:152  # npm install --no-save typescript@5.9 (declaration typecheck)
+      - release.yml:453  # npm install the published @urun-sh/sense@VERSION
+      - release.yml:458  # npm install --no-save typescript@5.9 (published typecheck)
