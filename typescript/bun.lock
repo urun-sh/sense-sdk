@@ -28,7 +28,7 @@
     },
   },
   "packages": {
-    "@fails-components/webtransport": ["@fails-components/webtransport@1.6.12", "", { "dependencies": { "@types/debug": "^4.1.7", "bindings": "^1.5.0", "debug": "^4.3.4" } }, "sha512-Oxe2wYceF+6lFMNgIChB1pHss+EgXNh8hDXgzas6UAtcUG17zgrnosQec/E24WMrpG+9wym7JhvXQ6CdTFoPhw=="],
+    "@fails-components/webtransport": ["@fails-components/webtransport@1.6.14", "", { "dependencies": { "@types/debug": "^4.1.7", "bindings": "^1.5.0", "debug": "^4.3.4" } }, "sha512-E0l/5Ly+58ozzX0XnPNNfdbwyPDnjtO/QN4c9GQpJFDEz2TtERhyGjf5kaCANhSbLEdjZdQoUQ3/VMVqQfgwnw=="],
 
     "@fails-components/webtransport-transport-http3-quiche": ["@fails-components/webtransport-transport-http3-quiche@1.6.12", "", { "dependencies": { "@types/debug": "^4.1.7", "bindings": "^1.5.0", "cmake-js": "^8.0.0", "debug": "^4.3.4", "node-addon-api": "^7.0.0", "prebuild-install": "^7.1.1" } }, "sha512-xpx7uPtdrCtBP81mUzndvTZSCLSHpQetCONs5CiGc09DzwUB0KTWhm0Uw3TkmBRvB9kDRYVzsGhM0AxroL+zow=="],
 
