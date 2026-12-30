@@ -635,18 +635,19 @@ const HANGUP_TIMEOUT_MS = 2_000
 
 /** Hang up a call this client opened and gave up: the hub frees its seat before
  * it answers. Best effort: a call that is not hung up ends by itself once its
- * connect token expires. */
-async function hangupCall(opts: WireOptions, callId: string): Promise<void> {
+ * connect token expires. `keepalive` lets the request outlive a leaving page. */
+async function hangupCall(opts: WireOptions, callId: string, keepalive = false): Promise<void> {
   try {
     const res = await fetch(`${opts.apiBaseUrl.replace(/\/+$/, '')}/v1/realtime/calls/${encodeURIComponent(callId)}`, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${opts.apiKey}` },
       redirect: 'error',
       signal: AbortSignal.timeout(HANGUP_TIMEOUT_MS),
+      keepalive,
     })
-    wdbg(`hangup of the abandoned call -> ${res.status}`)
+    wdbg(`hangup -> ${res.status}`)
   } catch (err) {
-    wdbg(`hangup of the abandoned call failed: ${errMessage(err)}`)
+    wdbg(`hangup failed: ${errMessage(err)}`)
   }
 }
 
@@ -841,6 +842,8 @@ export class RtcWire implements Wire {
   private closeCb: ((code?: number, reason?: string) => void) | null = null
   private pc: RtcPeerConnection | null = null
   private dc: RtcDataChannel | null = null
+  /** Drops the `pagehide` listener of a live call. */
+  private unwatchPage: (() => void) | null = null
 
   static available(): boolean {
     // Browser-only today: Node has no maintained W3C-shaped WebRTC that
@@ -884,9 +887,13 @@ export class RtcWire implements Wire {
       this.messageCb?.(typeof data === 'string' ? data : new TextDecoder().decode(data as ArrayBuffer))
       if (typeof data === 'string') wdbg(`S→C ${wireType(data)} ${data.length}B`)
     }
-    dc.onclose = () => this.closeCb?.()
+    const died = () => {
+      this.unwatchPage?.()
+      this.closeCb?.()
+    }
+    dc.onclose = died
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.closeCb?.()
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') died()
     }
 
     await pc.setLocalDescription(await pc.createOffer())
@@ -899,8 +906,33 @@ export class RtcWire implements Wire {
     if (res.status !== 201) {
       throw new TransportDialError(`POST /v1/realtime/calls -> ${res.status}: ${(await res.text()).slice(0, 200)}`)
     }
+    this.watchPage(pc, dc, res.headers.get('location')?.split('/').pop())
     await pc.setRemoteDescription({ type: 'answer', sdp: await res.text() })
     await this.waitDcOpen()
+  }
+
+  /** A page that closes or navigates away ends its call, so the seat it held can
+   * take the next caller. `pagehide`, not `visibilitychange`: a hidden page
+   * keeps its call. Node fires neither. */
+  private watchPage(pc: RtcPeerConnection, dc: RtcDataChannel, callId: string | undefined): void {
+    const page = globalThis as unknown as {
+      addEventListener?(type: string, cb: () => void, opts?: { once: boolean }): void
+      removeEventListener?(type: string, cb: () => void): void
+    }
+    if (page.addEventListener === undefined) return
+    const leave = () => {
+      this.unwatchPage?.()
+      // Silent: a close callback makes the session redial, and a page that is
+      // leaving must not take a seat again.
+      dc.onclose = null
+      pc.onconnectionstatechange = null
+      pc.close()
+      if (callId) void hangupCall(this.opts, callId, true)
+      // A page restored from the back/forward cache learns its wire died.
+      page.addEventListener!('pageshow', () => this.closeCb?.(), { once: true })
+    }
+    page.addEventListener('pagehide', leave)
+    this.unwatchPage = () => page.removeEventListener?.('pagehide', leave)
   }
 
   private async waitDcOpen(): Promise<void> {
@@ -937,6 +969,7 @@ export class RtcWire implements Wire {
   }
 
   async close(): Promise<void> {
+    this.unwatchPage?.()
     try {
       this.dc?.close()
     } catch {

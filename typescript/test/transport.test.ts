@@ -455,7 +455,10 @@ class FakeRtc {
     this.remote = d.sdp;
     this.dc.readyState = "open";
   }
-  close() {}
+  closed = false;
+  close() {
+    this.closed = true;
+  }
 }
 
 describe("queued calls dial", () => {
@@ -652,5 +655,58 @@ describe("abandoned QUIC call", () => {
   test("an answer with no call_id has nothing to hang up", async () => {
     const { sent } = await failedQuic(answer, refused);
     expect(sent).toEqual(["POST /v1/realtime/calls", "webrtc dial"]);
+  });
+});
+
+describe("webrtc call when the page leaves", () => {
+  /** A live webrtc wire in a fake page: the calls it sent and the close callbacks it fired. */
+  async function leaving(run: (page: { fire(type: string): void; wire: RtcWire; sent: () => string[]; redials: () => number }) => Promise<void>) {
+    const g = globalThis as unknown as Record<"addEventListener" | "removeEventListener" | "fetch", unknown>;
+    const saved = { addEventListener: g.addEventListener, removeEventListener: g.removeEventListener, fetch: g.fetch };
+    const target = new EventTarget();
+    g.addEventListener = target.addEventListener.bind(target);
+    g.removeEventListener = target.removeEventListener.bind(target);
+    const sent: string[] = [];
+    g.fetch = async (input: string, init: RequestInit) => {
+      sent.push(`${init.method} ${new URL(input).pathname}${init.keepalive ? " keepalive" : ""}`);
+      return init.method === "POST"
+        ? new Response("v=0 answer", { status: 201, headers: { location: "/v1/realtime/calls/rtc_m1.abc" } })
+        : new Response(null);
+    };
+    try {
+      await withCtors({ RTCPeerConnection: FakeRtc }, async () => {
+        const wire = new RtcWire({ ...baseOpts, transport: "webrtc" });
+        await wire.connect();
+        let redials = 0;
+        wire.onClose(() => redials++);
+        await run({ fire: (type) => void target.dispatchEvent(new Event(type)), wire, sent: () => sent, redials: () => redials });
+      });
+    } finally {
+      Object.assign(g, saved);
+    }
+  }
+
+  test("pagehide closes the peer connection and hangs the call up; a hidden page keeps it", async () => {
+    await leaving(async ({ fire, sent, redials }) => {
+      const pc = FakeRtc.last!;
+      fire("visibilitychange");
+      expect(pc.closed).toBe(false);
+      fire("pagehide");
+      expect(pc.closed).toBe(true);
+      expect(sent()).toEqual(["POST /v1/realtime/calls", "DELETE /v1/realtime/calls/rtc_m1.abc keepalive"]);
+      // The session redials on close: a page that is leaving must not take a seat again.
+      expect(redials()).toBe(0);
+      // Restored from the back/forward cache, it learns its wire died.
+      fire("pageshow");
+      expect(redials()).toBe(1);
+    });
+  });
+
+  test("a closed wire is not hung up when the page leaves", async () => {
+    await leaving(async ({ fire, wire, sent }) => {
+      await wire.close();
+      fire("pagehide");
+      expect(sent()).toEqual(["POST /v1/realtime/calls"]);
+    });
   });
 });
